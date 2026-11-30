@@ -2,7 +2,7 @@
 
 import { OPEN_FLOATING_TOOL } from "@/lib/roleplay-discussion";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type CSSProperties } from "react";
-import { BookOpen, Check, ChevronDown, Code2, FlaskConical, ImageIcon, Loader2, RefreshCw, SlidersHorizontal, UserRound, X } from "lucide-react";
+import { BookOpen, Check, ChevronDown, ChevronRight, Code2, FlaskConical, Folder, FolderPlus, ImageIcon, Loader2, RefreshCw, SlidersHorizontal, UserRound, X } from "lucide-react";
 import { CHAT_APP_SETTINGS_UPDATED_EVENT, loadChatAppSettings } from "@/lib/chat-storage";
 import {
     getFloatingDockState,
@@ -25,7 +25,7 @@ import {
     saveImageGenerationSettings,
 } from "@/lib/settings-storage";
 import type { ApiConfig, BindingConfig, BindingSlot, WorldBookConfig, ImageGenerationSettings } from "@/lib/settings-types";
-import { sortApiConfigsByName } from "@/lib/api-groups";
+import { buildGroupedApiView, createApiGroup, loadApiGroups, sortApiConfigsByName, sortModelIds, type ApiGroup } from "@/lib/api-groups";
 import { applyImageGenerationBinding, getActiveImageGenerationBindingId, getImageGenerationBindingOptions } from "@/lib/image-generation-binding";
 import { fetchImageGenerationModels, fetchNovelAiModels, filterLikelyImageModels, generateImageFromConfiguredApi } from "@/lib/image-generation-service";
 import { NOVELAI_COMMON_MODELS } from "@/lib/novelai-image-config";
@@ -72,6 +72,10 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
     const [selectedCharId, setSelectedCharId] = useState("");
     const [config, setConfig] = useState<BindingConfig>(EMPTY_BINDING_CONFIG);
     const [apiConfigs, setApiConfigs] = useState<ApiConfig[]>([]);
+    const [apiGroups, setApiGroups] = useState<ApiGroup[]>([]);
+    // 折叠状态是面板内临时态：默认全折叠，当前正在用的 API 所在文件夹自动展开；
+    // 每关一次面板就复位（设置页的折叠才是持久化的）
+    const [groupCollapsedOverride, setGroupCollapsedOverride] = useState<Record<string, boolean>>({});
     const [worldBooks, setWorldBooks] = useState<WorldBookConfig[]>([]);
     const [characters, setCharacters] = useState<Character[]>([]);
     const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({});
@@ -106,6 +110,7 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         setConfig(loadBindingConfig());
         // 展示按名称排序；写回仍以 loadApiConfigs() 原始顺序为骨架（见 updateApiModel）
         setApiConfigs(sortApiConfigsByName(loadApiConfigs()));
+        setApiGroups(loadApiGroups());
         setImageSettings(loadImageGenerationSettings());
         setWorldBooks(loadWorldBooks());
         setCharacters(nextCharacters);
@@ -140,10 +145,15 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         window.addEventListener("settings-bindings-updated", handleBindingsUpdated);
         window.addEventListener("settings-image-generation-updated", handleBindingsUpdated);
         window.addEventListener("focus", handleFocus);
+        // 在设置页切换「按名称 / 按时间」后，悬浮球的列表顺序也要同步刷新
+        window.addEventListener("api-sort-mode-changed", handleBindingsUpdated);
+        window.addEventListener("api-groups-updated", handleBindingsUpdated);
         return () => {
             window.removeEventListener("settings-bindings-updated", handleBindingsUpdated);
             window.removeEventListener("settings-image-generation-updated", handleBindingsUpdated);
             window.removeEventListener("focus", handleFocus);
+            window.removeEventListener("api-sort-mode-changed", handleBindingsUpdated);
+            window.removeEventListener("api-groups-updated", handleBindingsUpdated);
         };
     }, [enabled, reloadData]);
 
@@ -256,6 +266,39 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         saveBindingConfig(next);
     }, []);
 
+    // 分组视图：文件夹顺序与组内 API 顺序都遵循当前排序模式（与 API 设置页完全一致）
+    const groupedApiView = useMemo(
+        () => buildGroupedApiView(apiConfigs, apiGroups),
+        [apiConfigs, apiGroups],
+    );
+
+    // 每次重新打开面板，折叠状态复位：默认全折叠，当前在用的 API 所在文件夹自动展开
+    useEffect(() => {
+        if (!open) return;
+        setGroupCollapsedOverride({});
+    }, [open]);
+
+    // 面板内直接新建文件夹，不必再跑去设置页；建完立刻展开，让用户看到它
+    const createGroupInPanel = useCallback(() => {
+        const created = createApiGroup("新文件夹");
+        setApiGroups(loadApiGroups());
+        setGroupCollapsedOverride(prev => ({ ...prev, [created.id]: false }));
+    }, []);
+
+    const renderQuickApiOption = (api: ApiConfig) => (
+        <button
+            type="button"
+            key={api.id}
+            className="quick-action-option"
+            data-selected={currentSlot.apiConfigId === api.id}
+            disabled={characterDisabled || modelBusy !== null}
+            onClick={event => { updateApiConfig(api.id); event.currentTarget.closest("details")?.removeAttribute("open"); }}
+        >
+            <span>{api.name || api.defaultModel || api.provider}</span>
+            {currentSlot.apiConfigId === api.id ? <Check size={15} /> : null}
+        </button>
+    );
+
     const updateApiConfig = useCallback((apiConfigId: string | undefined) => {
         setModelStatus(null);
         if (scope === "global") {
@@ -366,8 +409,8 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                     ? payload.data.map((item: { id?: string }) => String(item.id || "")).filter(Boolean)
                     : [];
             if (models.length === 0) throw new Error("接口没有返回可用模型");
-            // 模型 ID 全为 ASCII，用自然序（numeric）即可，不引入 zh-CN
-            const ordered = Array.from(new Set(models)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            // 去重后统一走 sortModelIds：数字段按真实数值升序，gpt-image-2.5 在 2.6 之前
+            const ordered = sortModelIds(Array.from(new Set(models)));
             setFetchedModels(previous => ({ ...previous, [activeApiConfig.id]: ordered }));
             setModelStatus({ success: true, message: `已拉取 ${models.length} 个模型` });
         } catch (error) {
@@ -707,7 +750,19 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                         <section className="quick-action-section" data-disabled={characterDisabled ? "" : undefined}>
                             <div className="quick-action-section-heading">
                                 <span><Code2 size={16} />文字 API</span>
-                                {currentSlot.apiConfigId ? <small>{itemName(apiConfigs, currentSlot.apiConfigId)}</small> : <small>{scope === "global" ? "未设置" : "继承"}</small>}
+                                <span className="quick-action-heading-right">
+                                    {currentSlot.apiConfigId ? <small>{itemName(apiConfigs, currentSlot.apiConfigId)}</small> : <small>{scope === "global" ? "未设置" : "继承"}</small>}
+                                    <button
+                                        type="button"
+                                        className="quick-action-heading-btn"
+                                        disabled={characterDisabled || modelBusy !== null}
+                                        onClick={createGroupInPanel}
+                                        title="新建 API 文件夹"
+                                        aria-label="新建 API 文件夹"
+                                    >
+                                        <FolderPlus size={14} />
+                                    </button>
+                                </span>
                             </div>
                             <details>
                                 <summary className="quick-action-option" aria-label="选择文字 API 预设" style={{ cursor: "pointer", listStyle: "none" }}>
@@ -727,19 +782,48 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                                 </button>
                                 {apiConfigs.length === 0 ? (
                                     <div className="quick-action-empty">暂无 API 配置</div>
-                                ) : apiConfigs.map(api => (
-                                    <button
-                                        type="button"
-                                        key={api.id}
-                                        className="quick-action-option"
-                                        data-selected={currentSlot.apiConfigId === api.id}
-                                        disabled={characterDisabled || modelBusy !== null}
-                                        onClick={event => { updateApiConfig(api.id); event.currentTarget.closest("details")?.removeAttribute("open"); }}
-                                    >
-                                        <span>{api.name || api.defaultModel || api.provider}</span>
-                                        {currentSlot.apiConfigId === api.id ? <Check size={15} /> : null}
-                                    </button>
-                                ))}
+                                ) : apiGroups.length === 0 ? (
+                                    // 没有任何文件夹时保持原来的一整条平铺列表，行为与改前一致
+                                    apiConfigs.map(api => renderQuickApiOption(api))
+                                ) : (
+                                    groupedApiView.groups.map(({ group, configs: groupConfigs }) => {
+                                        const override = groupCollapsedOverride[group.id];
+                                        const collapsed = typeof override === "boolean"
+                                            ? override
+                                            : !groupConfigs.some(api => api.id === currentSlot.apiConfigId);
+                                        const selectedInside = groupConfigs.some(api => api.id === currentSlot.apiConfigId);
+                                        return (
+                                            <div className="quick-action-group" key={group.id}>
+                                                <button
+                                                    type="button"
+                                                    className="quick-action-folder"
+                                                    data-selected={selectedInside}
+                                                    disabled={characterDisabled || modelBusy !== null}
+                                                    onClick={() => setGroupCollapsedOverride(prev => ({ ...prev, [group.id]: !collapsed }))}
+                                                >
+                                                    {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                                                    <Folder size={15} />
+                                                    <span>{group.name}</span>
+                                                    <span className="quick-action-folder-count">{groupConfigs.length}</span>
+                                                    {selectedInside ? <Check size={14} /> : null}
+                                                </button>
+                                                {collapsed ? null : groupConfigs.length === 0 ? (
+                                                    <div className="quick-action-empty">文件夹还是空的</div>
+                                                ) : (
+                                                    <div className="quick-action-sublist">
+                                                        {groupConfigs.map(api => renderQuickApiOption(api))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        );
+                                    })
+                                )}
+                                {apiGroups.length > 0 && groupedApiView.ungrouped.length > 0 ? (
+                                    <div className="quick-action-group">
+                                        <div className="quick-action-ungrouped">未分组</div>
+                                        {groupedApiView.ungrouped.map(api => renderQuickApiOption(api))}
+                                    </div>
+                                ) : null}
                             </div>
                             </details>
                             <div className="quick-action-model-tools" data-disabled={!activeApiConfig ? "" : undefined}>

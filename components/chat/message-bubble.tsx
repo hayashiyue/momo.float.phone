@@ -24,8 +24,8 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
 import { createPortal } from "react-dom";
-import { Aperture, Blocks, MapPin, Maximize2, ReceiptText } from "lucide-react";
-import { retryChatGeneratedImage } from "@/lib/generated-image-retry";
+import { Aperture, Blocks, MapPin, Maximize2, ReceiptText, X } from "lucide-react";
+import { cancelChatGeneratedImage, retryChatGeneratedImage } from "@/lib/generated-image-retry";
 import { hasCharacterReferenceImage, hasUserReferenceImage } from "@/lib/image-generation-service";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
 import { ScanPayCard } from "@/components/chat/scan-pay-card";
@@ -1417,7 +1417,8 @@ function ImageBubble({
         const latestHasUserRef = hasUserReferenceImage(characterId, "chat");
         retryChatGeneratedImage(msg, characterId, nextDescription, latestHasRef ? useReferenceDraft : undefined, latestHasUserRef ? useUserReferenceDraft : false)
             .then(async (updated) => {
-                if (updated?.mediaUrl) {
+                // media-store:// 引用不能直接塞给 new Image().src，必须走 loadMediaObjectUrl 解析
+                if (updated?.mediaUrl && !isMediaStoreRef(updated.mediaUrl)) {
                     try {
                         const img = new Image();
                         img.src = updated.mediaUrl;
@@ -1497,7 +1498,7 @@ function ImageBubble({
     }
     if (isPending) {
         return (
-            <div className="chat-photo-card chat-photo-card--pending w-[180px] aspect-square rounded-none">
+            <div className="chat-photo-card chat-photo-card--pending w-[180px] aspect-square rounded-none" style={{ position: "relative" }}>
                 <div className="chat-photo-card-pending-inner">
                     <div className="chat-photo-card-loader" aria-hidden="true">
                         <span className="chat-photo-card-loader-orbit" />
@@ -1505,6 +1506,33 @@ function ImageBubble({
                     </div>
                     <div className="chat-photo-card-pending-text">图片接收中...</div>
                 </div>
+                {/* 独立取消入口：文字出完后发送按钮已释放，用户需要单独中断这一张图 */}
+                <button
+                    type="button"
+                    aria-label="取消这张图片的生成"
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        cancelChatGeneratedImage(msg.id, msg.mediaData);
+                    }}
+                    style={{
+                        position: "absolute",
+                        top: 6,
+                        right: 6,
+                        width: 20,
+                        height: 20,
+                        borderRadius: "50%",
+                        border: "none",
+                        background: "rgba(0,0,0,0.45)",
+                        color: "#fff",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        padding: 0,
+                        cursor: "pointer",
+                    }}
+                >
+                    <X size={12} strokeWidth={2.4} />
+                </button>
             </div>
         );
     }
@@ -2103,7 +2131,8 @@ function MediaFileBubble({
         const latestHasUserRef = hasUserReferenceImage(characterId, "chat");
         retryChatGeneratedImage(msg, characterId, nextDescription, latestHasRef ? imageUseReferenceDraft : undefined, latestHasUserRef ? imageUseUserReferenceDraft : false)
             .then(async (updated) => {
-                if (updated?.mediaUrl) {
+                // media-store:// 引用不能直接塞给 new Image().src，必须走 loadMediaObjectUrl 解析
+                if (updated?.mediaUrl && !isMediaStoreRef(updated.mediaUrl)) {
                     try {
                         const img = new Image();
                         img.src = updated.mediaUrl;

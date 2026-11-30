@@ -818,7 +818,8 @@ const messagePositionsBySession = new Map<string, number[]>();
 // 失效条件完全复用上方已有的「引用或长度变化」判断，无需在任何写函数里挂钩子。
 const _sortedSessionCache = new Map<string, ChatMessage[]>();
 
-function getSortedSessionMessages(sessionId: string): ChatMessage[] {
+/** 确保 messagePositionsBySession 与当前消息数组一致；索引只在引用或长度变化时重建一次 */
+function ensureMessagePositionsIndexed(): ChatMessage[] {
     const messages = _loadAllMessages();
     // 缓存位置而非消息对象：编辑/撤回替换原对象时仍会读到最新内容。
     if (indexedMessages !== messages || indexedMessageCount !== messages.length) {
@@ -832,6 +833,11 @@ function getSortedSessionMessages(sessionId: string): ChatMessage[] {
         indexedMessageCount = messages.length;
         _sortedSessionCache.clear();
     }
+    return messages;
+}
+
+function getSortedSessionMessages(sessionId: string): ChatMessage[] {
+    const messages = ensureMessagePositionsIndexed();
     const cached = _sortedSessionCache.get(sessionId);
     if (cached) return cached.slice();
     const sorted = (messagePositionsBySession.get(sessionId) || []).map(index => messages[index]).sort(compareChatMessages);
@@ -2716,16 +2722,23 @@ export function getLatestCharacterStateValues(
 ): StateValue[] {
     if (!characterId) return [];
     const sessionsById = new Map(loadChatSessions().map(session => [session.id, session]));
-    const candidates = _loadAllMessages()
-        .filter(msg => {
-            if (!isBeforeStateCutoff(msg, options?.before)) return false;
-            return getStateOwnerCharacterId(msg, sessionsById) === characterId;
-        })
-        .sort((a, b) => {
-            const timeDiff = getMessageTimeValue(b) - getMessageTimeValue(a);
-            if (timeDiff !== 0) return timeDiff;
-            return b.id.localeCompare(a.id);
-        });
+    // 原实现对全库做 filter + sort，只为取第一条；一万条消息即全表扫描 + 全排两遍。
+    // 改成单趟遍历 + 取时间最大的一条：O(N)、无排序、无额外数组分配。
+    //
+    // 这里刻意不调 getSortedSessionMessages()：它内部会懒重建全表位置索引，
+    // 而且按会话逐个调用等于把索引重建 N 遍，万条消息下是同步的数百万次操作，
+    // 主线程直接被锁死——点生成就闪退，正是这个原因。
+    const allMessages = _loadAllMessages();
+    let best: ChatMessage | null = null;
+    for (let i = 0; i < allMessages.length; i += 1) {
+        const msg = allMessages[i];
+        if (!msg.stateValues || msg.stateValues.length === 0) continue;
+        if (!isBeforeStateCutoff(msg, options?.before)) continue;
+        if (getStateOwnerCharacterId(msg, sessionsById) !== characterId) continue;
+        if (!best) { best = msg; continue; }
+        const timeDiff = getMessageTimeValue(msg) - getMessageTimeValue(best);
+        if (timeDiff > 0 || (timeDiff === 0 && msg.id > best.id)) best = msg;
+    }
 
-    return candidates[0]?.stateValues || [];
+    return best?.stateValues || [];
 }

@@ -15,6 +15,7 @@ import {
     renameApiGroup,
     saveApiGroups,
     saveApiSortMode,
+    sortModelIds,
     toggleApiGroupCollapsed,
     type ApiGroup,
     type ApiSortMode,
@@ -134,7 +135,7 @@ export function ApiSettings() {
                 <button
                     onClick={handleToggleSortMode}
                     title={sortMode === "name"
-                        ? "当前：按名称排序（ASCII 开头排在前，各自组内自然序）。点击切换为按时间（保持存储顺序）"
+                        ? "当前：按名称排序（中文 → 特殊符号 → 英文，组内数字按数值升序）。点击切换为按时间（保持存储顺序）"
                         : "当前：按时间排序（保持存储顺序，configs[0] 仍为默认取值）。点击切换为按名称"}
                     className="api-sort-btn inline-flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-[20px] bg-black/5 px-3 text-xs font-bold text-black shadow-sm transition-all hover:bg-black/10 active:scale-95 focus:outline-none"
                 >
@@ -212,9 +213,9 @@ export function ApiSettings() {
             } else {
                 throw new Error("返回数据格式不符合预期");
             }
-            // 模型 ID 全为 ASCII：去重后按自然序排列即可，不引入 zh-CN
-            const orderedModels = Array.from(new Set(modelNames))
-                .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            // 去重后按统一自然序排列：数字段按真实数值升序（gpt-image-2.5 在 2.6 之前），
+            // 不能沿用 localeCompare 的 numeric——它只认整数段，会把 2.6 排到 2.5 前面。
+            const orderedModels = sortModelIds(Array.from(new Set(modelNames)));
             setFetchedModels(prev => ({ ...prev, [config.id]: orderedModels }));
             setTestResult(prev => ({ ...prev, [config.id]: { success: true, message: `成功获取 ${modelNames.length} 个模型` } }));
         } catch (error: unknown) {
@@ -457,6 +458,28 @@ export function ApiSettings() {
                                                 placeholder="例如: 我的 OpenAI"
                                             />
                                         </div>
+
+                                        {/* 所属文件夹：紧贴配置名称下方，属于「这条配置归到哪」而不是服务商信息 */}
+                                        <div className="flex flex-col gap-1">
+                                            <label className="menu-desc ml-1">所属文件夹</label>
+                                            <select
+                                                value={config.groupId || ""}
+                                                onChange={(e) => {
+                                                    const nextGroupId = e.target.value || undefined;
+                                                    const stored = loadApiConfigs();
+                                                    const next = stored.map(item => item.id === config.id ? { ...item, groupId: nextGroupId } : item);
+                                                    saveApiConfigs(next);
+                                                    setConfigs(next);
+                                                }}
+                                                className="ui-select"
+                                            >
+                                                <option value="">未分组</option>
+                                                {groups.map(group => (
+                                                    <option key={group.id} value={group.id}>{group.name}</option>
+                                                ))}
+                                            </select>
+                                        </div>
+
                                         <div className="flex flex-col gap-1">
                                             <label className="menu-desc ml-1">服务商 (Provider)</label>
                                             <select
@@ -565,26 +588,6 @@ export function ApiSettings() {
                                             </Alert>
                                         )}
 
-                                        <div className="flex flex-col gap-1">
-                                            <label className="menu-desc ml-1">所属文件夹</label>
-                                            <select
-                                                value={config.groupId || ""}
-                                                onChange={(e) => {
-                                                    const nextGroupId = e.target.value || undefined;
-                                                    const stored = loadApiConfigs();
-                                                    const next = stored.map(item => item.id === config.id ? { ...item, groupId: nextGroupId } : item);
-                                                    saveApiConfigs(next);
-                                                    setConfigs(next);
-                                                }}
-                                                className="ui-select"
-                                            >
-                                                <option value="">未分组</option>
-                                                {groups.map(group => (
-                                                    <option key={group.id} value={group.id}>{group.name}</option>
-                                                ))}
-                                            </select>
-                                        </div>
-
                                         <div
                                             className="ui-toggle-row mt-2 overflow-visible"
                                             style={{ display: "block", position: "relative", height: "auto", flexShrink: 0, padding: "14px 76px 14px 16px" }}
@@ -692,6 +695,8 @@ export function ApiSettings() {
                     confirmLabel="确认删除"
                     cancelLabel="取消"
                     onConfirm={() => {
+                        // 必须传 loadApiConfigs() 的原始顺序：deleteApiGroupAndRelease 会整份落库，
+                        // 传排序后的展示副本会把名称序持久化、连带改掉 configs[0] 的默认取值。
                         const stored = loadApiConfigs();
                         deleteApiGroupAndRelease(confirmDeleteGroupId, stored);
                         setGroups(loadApiGroups());

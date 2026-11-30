@@ -170,6 +170,19 @@ export function BindingManager() {
         return () => window.removeEventListener(CUSTOM_APPS_UPDATED_EVENT, handler);
     }, []);
 
+    // 在 API 设置页切换「按名称 / 按时间」后，全局/角色/分应用/辅助绑定里的下拉顺序要跟着变
+    useEffect(() => {
+        if (!isLoaded) return;
+        const handler = () => reloadData();
+        window.addEventListener("api-sort-mode-changed", handler);
+        window.addEventListener("api-groups-updated", handler);
+        return () => {
+            window.removeEventListener("api-sort-mode-changed", handler);
+            window.removeEventListener("api-groups-updated", handler);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isLoaded]);
+
     const getCustomAppByBindingId = (appId: string | null | undefined): InstalledCustomApp | null => {
         if (!appId?.startsWith(CUSTOM_APP_BINDING_PREFIX)) return null;
         const customAppId = appId.slice(CUSTOM_APP_BINDING_PREFIX.length);

@@ -17,7 +17,7 @@ import {
     DeletedMemorySourceError,
 } from "./memory-storage";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
-import { loadNativeTimeline, formatTimelineForSummarization, filterTimelineByAllowedSources } from "./short-term-assembler";
+import { loadNativeTimelineAsync, formatTimelineForSummarization, filterTimelineByAllowedSources } from "./short-term-assembler";
 import { generateEmbedding, resolveEmbeddingModel } from "./memory-embedding";
 import { simpleLLMCall } from "./api-helpers";
 import { maybeRunCoreMemoryPipeline } from "./core-memory-builder";
@@ -86,8 +86,11 @@ export async function runSummarizationPipeline(
     // 记忆来源开关同样作用于长期总结：被关掉的来源不进总结素材。
     // 进度水位线取「过滤后」最后一条的时间，因此关掉的来源不会把水位线推过头，
     // 但已被水位线越过的内容重新打开后也不会回补——这一点在设置里已注明。
+    // 必须走异步版：同步版 loadNativeTimeline 会把 generator 的每个 yield 原地空转，
+    // 在单个帧内反序列化聊天/朋友圈/日记/剧场/面对面等十几类模块的全部数据。
+    // 总结通常紧跟在一次生成结束后触发，那一帧如果被锁死，用户切到工坊打字就会卡住甚至闪退。
     const allEntries = filterTimelineByAllowedSources(
-        loadNativeTimeline(characterId, afterTimestamp ? { afterTimestamp } : undefined),
+        await loadNativeTimelineAsync(characterId, afterTimestamp ? { afterTimestamp } : undefined),
         config.shortTermAllowedSources,
     );
 

@@ -23,8 +23,14 @@ const MASCOT_DB_VERSION = 2;
 const MASCOT_CHAT_STORE = "chat";
 const MASCOT_MESSAGES_KEY = "messages"; // 旧版单会话键，仅用于迁移
 const MASCOT_STATE_KEY = "state";
-const MAX_STORED_MASCOT_MESSAGES = 50;
+// 存储上限：原为 50，而 normalizeMessages 每次发送/每轮流式/每条工具结果都会跑，
+// 于是聊到第 51 条时最上面的消息被真删除（不是显示问题），落盘的也只剩 50 条。
+// 上下文另有独立窗口（mascot-engine 的 history.slice(-40)），所以放宽到 200 不增加 Token。
+const MAX_STORED_MASCOT_MESSAGES = 200;
 const MAX_MASCOT_SESSIONS = 30;
+// 流式预览最小提交间隔：与工坊 qa-chat-store 的 PAINT_MIN_INTERVAL_MS 同口径。
+// 更短的间隔会让每个 SSE 碎片都触发一次全量 publish + 落盘，主线程被占满。
+const MASCOT_PAINT_MIN_INTERVAL_MS = 120;
 
 export type MascotSession = {
     id: string;
@@ -58,14 +64,33 @@ let abortRequested = false;
 let abortController: AbortController | null = null;
 let snapshot: MascotChatSnapshot = { messages, sessions, activeSessionId, hydrated, isThinking };
 
-function openMascotDb(): IDBOpenDBRequest {
-    const request = indexedDB.open(MASCOT_DB_NAME, MASCOT_DB_VERSION);
-    request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains(MASCOT_CHAT_STORE)) {
-            request.result.createObjectStore(MASCOT_CHAT_STORE);
-        }
-    };
-    return request;
+// 单例连接：原实现每次 persistState 都 indexedDB.open() 再 close()，
+// 流式吐字期间每个网络包都付一次完整握手开销。这里只在首次打开时握手。
+let _mascotDbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openMascotDb(): Promise<IDBDatabase | null> {
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    if (_mascotDbPromise) return _mascotDbPromise;
+    _mascotDbPromise = new Promise<IDBDatabase | null>((resolve) => {
+        const request = indexedDB.open(MASCOT_DB_NAME, MASCOT_DB_VERSION);
+        request.onupgradeneeded = () => {
+            if (!request.result.objectStoreNames.contains(MASCOT_CHAT_STORE)) {
+                request.result.createObjectStore(MASCOT_CHAT_STORE);
+            }
+        };
+        request.onsuccess = () => {
+            const db = request.result;
+            // WebKit 会静默关闭空闲连接：失效时置空，下次重新打开。
+            db.addEventListener("close", () => { _mascotDbPromise = null; });
+            db.addEventListener("versionchange", () => {
+                try { db.close(); } catch { /* ignore */ }
+                _mascotDbPromise = null;
+            });
+            resolve(db);
+        };
+        request.onerror = () => { _mascotDbPromise = null; resolve(null); };
+    });
+    return _mascotDbPromise;
 }
 
 function emit() {
@@ -78,23 +103,19 @@ function emit() {
 
 function persistState() {
     if (typeof indexedDB === "undefined") return;
-    try {
-        const req = openMascotDb();
-        req.onsuccess = () => {
-            try {
-                if (!req.result.objectStoreNames.contains(MASCOT_CHAT_STORE)) return;
-                const tx = req.result.transaction(MASCOT_CHAT_STORE, "readwrite");
-                const state: PersistedMascotState = { sessions, activeSessionId };
-                tx.objectStore(MASCOT_CHAT_STORE).put(state, MASCOT_STATE_KEY);
-                tx.oncomplete = () => req.result.close();
-                tx.onerror = () => req.result.close();
-            } catch {
-                // Keep in-memory chat usable even if persistence fails.
-            }
-        };
-    } catch {
-        // Ignore IndexedDB availability issues.
-    }
+    void openMascotDb().then((db) => {
+        if (!db) return;
+        try {
+            if (!db.objectStoreNames.contains(MASCOT_CHAT_STORE)) return;
+            const tx = db.transaction(MASCOT_CHAT_STORE, "readwrite");
+            const state: PersistedMascotState = { sessions, activeSessionId };
+            tx.objectStore(MASCOT_CHAT_STORE).put(state, MASCOT_STATE_KEY);
+            // 单例连接不 close，交给事务自然结束
+            tx.onerror = () => { /* Keep in-memory chat usable even if persistence fails. */ };
+        } catch {
+            // Keep in-memory chat usable even if persistence fails.
+        }
+    });
 }
 
 function withTimestamp(msg: MascotMsg): MascotMsg {
@@ -282,11 +303,17 @@ function publishMessages(nextMessages: MascotMsg[], options: { persist?: boolean
     const active = getActiveMascotSession();
     if (active) {
         const now = Date.now();
-        sessions = sessions
-            .map((session) => session.id === active.id
+        // 流式刷新（persist:false）时只更新当前会话的 messages，不重排 30 个会话：
+        // 排序结果在流式期间不会变化，而 sort 每次都要跑一遍比较。
+        sessions = options.persist === false
+            ? sessions.map((session) => session.id === active.id
                 ? { ...session, messages, updatedAt: now }
                 : session)
-            .sort((a, b) => b.updatedAt - a.updatedAt);
+            : sessions
+                .map((session) => session.id === active.id
+                    ? { ...session, messages, updatedAt: now }
+                    : session)
+                .sort((a, b) => b.updatedAt - a.updatedAt);
     }
     if (options.persist !== false) persistState();
     emit();
@@ -416,15 +443,17 @@ export async function hydrateMascotChat(): Promise<void> {
             finishWithMessages([], false);
             return;
         }
-        const req = openMascotDb();
-        req.onsuccess = () => {
+        void openMascotDb().then((db) => {
+            if (!db) {
+                finishWithMessages([], false);
+                return;
+            }
             try {
-                if (!req.result.objectStoreNames.contains(MASCOT_CHAT_STORE)) {
-                    req.result.close();
+                if (!db.objectStoreNames.contains(MASCOT_CHAT_STORE)) {
                     finishWithMessages([], false);
                     return;
                 }
-                const tx = req.result.transaction(MASCOT_CHAT_STORE, "readonly");
+                const tx = db.transaction(MASCOT_CHAT_STORE, "readonly");
                 const store = tx.objectStore(MASCOT_CHAT_STORE);
                 const stateGet = store.get(MASCOT_STATE_KEY);
                 stateGet.onsuccess = () => {
@@ -441,7 +470,6 @@ export async function hydrateMascotChat(): Promise<void> {
                         messages = sessions.find((session) => session.id === activeSessionId)?.messages ?? [];
                         hydrated = true;
                         emit();
-                        req.result.close();
                         resolve();
                         return;
                     }
@@ -450,24 +478,19 @@ export async function hydrateMascotChat(): Promise<void> {
                     const legacyGet = store.get(MASCOT_MESSAGES_KEY);
                     legacyGet.onsuccess = () => {
                         const loaded = Array.isArray(legacyGet.result) ? normalizeMessages(legacyGet.result) : [];
-                        req.result.close();
                         finishWithMessages(loaded, loaded.length > 0);
                     };
                     legacyGet.onerror = () => {
-                        req.result.close();
                         finishWithMessages([], false);
                     };
                 };
                 stateGet.onerror = () => {
-                    req.result.close();
                     finishWithMessages([], false);
                 };
             } catch {
-                try { req.result.close(); } catch {}
                 finishWithMessages([], false);
             }
-        };
-        req.onerror = () => finishWithMessages([], false);
+        });
     });
     return hydratePromise;
 }
@@ -538,7 +561,10 @@ export async function generateMascotReply({
             const streamToolMessages: MascotMsg[] = [];
             const paintStream = async (force = false) => {
                 const now = Date.now();
-                if (!force && streamedDisplay.length - lastStreamPaintLength < 12 && now - lastStreamPaintAt < 50) return;
+                // 纯时间门槛（原来是「增量<12 && 距上次<50ms」的 && 组合）：
+                // 吐字快时每个网络包增量都 ≥12 字符，条件恒为假，节流形同虚设，
+                // 每个包都走一遍 publishMessages（全量 map+slice + 30 会话 sort + 全量广播）。
+                if (!force && now - lastStreamPaintAt < MASCOT_PAINT_MIN_INTERVAL_MS) return;
                 lastStreamPaintAt = now;
                 lastStreamPaintLength = streamedDisplay.length;
                 const liveItems: MascotMsg[] = [];

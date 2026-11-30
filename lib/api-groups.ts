@@ -45,26 +45,73 @@ export function saveApiSortMode(mode: ApiSortMode): void {
     }
 }
 
-/** ASCII 开头（数字/英文/半角符号）整体排在非 ASCII（中文等）之前 */
-export function isAsciiLead(text: string): boolean {
-    if (!text) return false;
+/**
+ * 首字符分组：0 = 中文，1 = 特殊符号，2 = 英文/数字。
+ * 列表整体顺序就是 中文 → 特殊符号 → 英文。
+ */
+function labelClassRank(text: string): number {
+    if (!text) return 2;
     const code = text.charCodeAt(0);
-    return code < 0x80;
+    // 统一表意文字（含扩展 A、兼容区）、假名、谚文 → 中文组
+    if ((code >= 0x4e00 && code <= 0x9fff)
+        || (code >= 0x3400 && code <= 0x4dbf)
+        || (code >= 0xf900 && code <= 0xfaff)
+        || (code >= 0x3040 && code <= 0x30ff)
+        || (code >= 0xac00 && code <= 0xd7af)) return 0;
+    // ASCII 字母与数字 → 英文组
+    if ((code >= 0x30 && code <= 0x39)
+        || (code >= 0x41 && code <= 0x5a)
+        || (code >= 0x61 && code <= 0x7a)) return 2;
+    // 其余（半角/全角标点、emoji 等）→ 特殊符号组
+    return 1;
+}
+
+/** 切成「数字段（允许小数点）」与「非数字段」，交替排列 */
+function splitNumericSegments(text: string): string[] {
+    return text.split(/(\d+(?:\.\d+)?)/);
+}
+
+function isNumericSegment(segment: string): boolean {
+    return segment.length > 0 && /^\d/.test(segment) && Number.isFinite(Number(segment));
 }
 
 /**
- * 名称比较：ASCII 组在前、非 ASCII 组在后，各自组内自然序。
- * 严禁对全体直接用 "zh-CN"——那会把中文排到英文前面。
+ * 名称比较：中文 → 特殊符号 → 英文，组内自然序。
+ *
+ * 数字段一律按真实数值升序比较，不走 localeCompare 的 numeric：
+ * localeCompare 只认整数段、不认小数点，会把 gpt-image-2.6 的 "2.6" 拆成 2|.|6，
+ * 结果把 0.1 排到 0.09 前面、把 2.6 排到 2.5 前面。这里必须用 Number 直接比大小，
+ * 保证 0.09 < 0.1 < 0.12、2 < 10、gpt-image-2.5 < gpt-image-2.6。
  */
-export function compareLabelAsciiFirst(a: string, b: string): number {
-    const aAscii = isAsciiLead(a);
-    const bAscii = isAsciiLead(b);
-    if (aAscii !== bAscii) return aAscii ? -1 : 1;
-    if (aAscii && bAscii) {
-        return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+export function compareLabelNatural(a: string, b: string): number {
+    const rankA = labelClassRank(a);
+    const rankB = labelClassRank(b);
+    if (rankA !== rankB) return rankA - rankB;
+
+    const segmentsA = splitNumericSegments(a);
+    const segmentsB = splitNumericSegments(b);
+    const shared = Math.min(segmentsA.length, segmentsB.length);
+    for (let i = 0; i < shared; i += 1) {
+        const segA = segmentsA[i];
+        const segB = segmentsB[i];
+        if (segA === segB) continue;
+        const numA = isNumericSegment(segA);
+        const numB = isNumericSegment(segB);
+        if (numA && numB) {
+            const valueA = Number(segA);
+            const valueB = Number(segB);
+            if (valueA !== valueB) return valueA - valueB;
+            // 数值相等（如 0.1 与 0.10）时用长度定序，保证结果稳定
+            if (segA.length !== segB.length) return segA.length - segB.length;
+            continue;
+        }
+        return segA.localeCompare(segB, "zh-CN", { numeric: true, sensitivity: "base" });
     }
-    return a.localeCompare(b, "zh-CN", { numeric: true });
+    return segmentsA.length - segmentsB.length;
 }
+
+/** 兼容旧调用名 */
+export const compareLabelAsciiFirst = compareLabelNatural;
 
 function labelOf(config: ApiConfig): string {
     return config.name || config.defaultModel || config.provider || "";
@@ -73,12 +120,20 @@ function labelOf(config: ApiConfig): string {
 /** "name" 模式排序；"time" 模式直接返回副本（保持存储顺序） */
 export function sortApiConfigsByName(configs: ApiConfig[]): ApiConfig[] {
     if (loadApiSortMode() === "time") return [...configs];
-    return [...configs].sort((a, b) => compareLabelAsciiFirst(labelOf(a), labelOf(b)));
+    return [...configs].sort((a, b) => compareLabelNatural(labelOf(a), labelOf(b)));
 }
 
 export function sortApiGroupsByName(groups: ApiGroup[]): ApiGroup[] {
     if (loadApiSortMode() === "time") return [...groups];
-    return [...groups].sort((a, b) => compareLabelAsciiFirst(a.name, b.name));
+    return [...groups].sort((a, b) => compareLabelNatural(a.name, b.name));
+}
+
+/**
+ * 模型 ID 自然序：模型名基本是英文，不套中文分组规则，但仍必须按真实数值升序
+ * （gpt-image-2.5 在 gpt-image-2.6 之前），不能沿用 localeCompare 的 numeric。
+ */
+export function sortModelIds(models: string[]): string[] {
+    return [...models].sort((a, b) => compareLabelNatural(a, b));
 }
 
 // ── 文件夹 ──────────────────────────────────────────────
@@ -140,6 +195,11 @@ const API_CONFIGS_KEY_LOCAL = "ai_phone_api_configs_v1";
 
 function saveApiConfigsRaw(configs: ApiConfig[]): void {
     kvSet(API_CONFIGS_KEY_LOCAL, JSON.stringify(configs));
+    // 与 settings-storage 的 saveApiConfigs 保持同一套通知：
+    // 拖拽归组 / 删除文件夹释放后，快捷球与绑定页要能立刻读到新的归属。
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("settings-bindings-updated"));
+    }
 }
 
 export type GroupedApiView = {

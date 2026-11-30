@@ -1136,6 +1136,10 @@ export function MascotFloat() {
           user-select: none;
           -webkit-touch-callout: none;
           touch-action: none;
+          /* 常驻 will-change 会把悬浮球永久锁成 GPU 合成层，显存压力翻倍；
+             只在真正拖拽时（.mascot-float[data-dragging]）临时提升。 */
+        }
+        .mascot-float[data-dragging] {
           will-change: transform;
         }
         .mascot-flight-img {
@@ -1149,7 +1153,6 @@ export function MascotFloat() {
           pointer-events: none;
           transform-origin: center center;
           transform: translate3d(0, 0, 0) scale(1);
-          will-change: transform, opacity;
           filter: drop-shadow(0 4px 14px rgba(0,0,0,0.28));
           backface-visibility: hidden;
         }
@@ -1161,11 +1164,8 @@ export function MascotFloat() {
           height: 100%;
           object-fit: contain;
           filter: drop-shadow(0 2px 8px rgba(0,0,0,0.3));
-          animation: mascot-idle 3s ease-in-out infinite;
-        }
-        @keyframes mascot-idle {
-          0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(-4px); }
+          /* 常驻悬浮球的无限上下浮动已移除：它一直在动，会让背后任何 backdrop-filter
+             每帧重新快照，也让合成层永不释放。改成静态呈现。 */
         }
         .mascot-float:active .mascot-float-img {
           transform: scale(0.9);
@@ -1188,7 +1188,6 @@ export function MascotFloat() {
           box-shadow: var(--mascot-panel-shadow, 0 8px 32px rgba(0,0,0,0.4));
           animation: mascot-panel-in 0.25s ease;
           transform-origin: right bottom;
-          will-change: transform, opacity;
         }
         @keyframes mascot-panel-in {
           from { opacity: 0; transform: translateY(12px) scale(0.95); }
@@ -1604,16 +1603,11 @@ export function MascotFloat() {
           border-radius: 50%;
           background: var(--mascot-accent, rgba(200,180,240,0.95));
           vertical-align: middle;
-          animation: mascot-dot-bounce 1s infinite ease-in-out;
+          /* 思考中的三点跳动改为静态：infinite 动画会在生成期间持续驱动重绘 */
+          opacity: 0.8;
           box-shadow: 0 0 6px currentColor;
         }
-        .mascot-thinking .mascot-dot:nth-child(1) { animation-delay: 0s; }
-        .mascot-thinking .mascot-dot:nth-child(2) { animation-delay: 0.15s; }
-        .mascot-thinking .mascot-dot:nth-child(3) { animation-delay: 0.3s; }
-        @keyframes mascot-dot-bounce {
-          0%, 70%, 100% { transform: scale(0.6); opacity: 0.5; }
-          35% { transform: scale(1.15); opacity: 1; }
-        }
+
 
         /* ── Image upload ── */
         .mascot-msg-images {
@@ -1635,11 +1629,8 @@ export function MascotFloat() {
           width: 100px;
           height: 100px;
           background: var(--mascot-btn-bg, rgba(255,255,255,0.04));
-          animation: mascot-img-pulse 1.2s ease-in-out infinite;
-        }
-        @keyframes mascot-img-pulse {
-          0%, 100% { opacity: 0.4; }
-          50% { opacity: 0.7; }
+          /* 占位脉冲改为静态半透明，避免多张图同时加载时叠加无限重绘 */
+          opacity: 0.55;
         }
         .mascot-pending-images {
           display: flex;
@@ -1769,7 +1760,7 @@ export function MascotFloat() {
         }
         .mascot-tool-step[data-running="1"] .mascot-tool-step-icon {
           color: var(--mascot-accent, rgba(200,180,240,0.9));
-          animation: mascot-tool-spin 1.4s linear infinite;
+          /* 工具运行中的旋转改为静态：工具轮次期间不应持续驱动合成 */
           display: inline-block;
         }
         .mascot-tool-step[data-success="1"] .mascot-tool-step-icon {
@@ -1800,11 +1791,6 @@ export function MascotFloat() {
           max-width: 120px;
           max-height: 120px;
         }
-        @keyframes mascot-tool-spin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
-        }
-
         /* ── Module Drawer ── */
         .mascot-module-drawer {
           margin-bottom: 8px;

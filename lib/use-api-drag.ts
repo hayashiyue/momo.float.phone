@@ -44,15 +44,6 @@ export function useApiDrag({ onDrop }: UseApiDragOptions) {
         }
     }, []);
 
-    const finish = useCallback((committed: boolean) => {
-        clearTimer();
-        const id = activeId.current;
-        activeId.current = null;
-        startPoint.current = null;
-        setDrag(null);
-        if (committed && id) onDropRef.current(id, undefined);
-    }, [clearTimer]);
-
     const onPointerDown = useCallback((configId: string, label: string) => (event: React.PointerEvent) => {
         if (event.button !== 0 && event.pointerType === "mouse") return;
         activeId.current = configId;
@@ -97,7 +88,14 @@ export function useApiDrag({ onDrop }: UseApiDragOptions) {
             startPoint.current = null;
             return;
         }
-        const groupId = findDropGroupId(event.target);
+        // 必须用 elementFromPoint 而不是 event.target：
+        // iOS 触屏有隐式 pointer capture，松手时 target 永远是原卡片本身，
+        // 用 target.closest() 判定会永远落空，表现为「手机上怎么拖都进不去文件夹」。
+        // 幽灵浮层已设 pointer-events:none，不会遮挡命中。
+        const hit = typeof document !== "undefined"
+            ? document.elementFromPoint(event.clientX, event.clientY)
+            : null;
+        const groupId = findDropGroupId(hit);
         const id = activeId.current;
         clearTimer();
         activeId.current = null;

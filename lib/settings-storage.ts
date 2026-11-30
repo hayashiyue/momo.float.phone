@@ -711,6 +711,9 @@ export function loadApiConfigs(): ApiConfig[] {
 export function saveApiConfigs(configs: ApiConfig[]): void {
     if (typeof window === "undefined") return;
     kvSet(API_CONFIGS_KEY, JSON.stringify(configs.map(normalizeApiConfig)));
+    // 设置页改名 / 改分组 / 增删配置后，快捷球与绑定页的下拉要能立刻同步，
+    // 否则面板开着的时候看到的仍是旧列表。
+    window.dispatchEvent(new CustomEvent("settings-bindings-updated"));
 }
 
 // --- Voice Configs ──────────────────────────────────────────
