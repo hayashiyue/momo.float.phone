@@ -25,6 +25,7 @@ import {
     saveImageGenerationSettings,
 } from "@/lib/settings-storage";
 import type { ApiConfig, BindingConfig, BindingSlot, WorldBookConfig, ImageGenerationSettings } from "@/lib/settings-types";
+import { sortApiConfigsByName } from "@/lib/api-groups";
 import { applyImageGenerationBinding, getActiveImageGenerationBindingId, getImageGenerationBindingOptions } from "@/lib/image-generation-binding";
 import { fetchImageGenerationModels, fetchNovelAiModels, filterLikelyImageModels, generateImageFromConfiguredApi } from "@/lib/image-generation-service";
 import { NOVELAI_COMMON_MODELS } from "@/lib/novelai-image-config";
@@ -103,7 +104,8 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
     const reloadData = useCallback(() => {
         const nextCharacters = loadCharacters();
         setConfig(loadBindingConfig());
-        setApiConfigs(loadApiConfigs());
+        // 展示按名称排序；写回仍以 loadApiConfigs() 原始顺序为骨架（见 updateApiModel）
+        setApiConfigs(sortApiConfigsByName(loadApiConfigs()));
         setImageSettings(loadImageGenerationSettings());
         setWorldBooks(loadWorldBooks());
         setCharacters(nextCharacters);
@@ -270,11 +272,14 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
 
     const updateApiModel = useCallback((model: string) => {
         if (!activeApiConfig || !model) return;
-        const next = apiConfigs.map(api => api.id === activeApiConfig.id ? { ...api, defaultModel: model } : api);
-        setApiConfigs(next);
-        saveApiConfigs(next);
+        // 本组件持有的是排序后的展示副本：必须用 loadApiConfigs() 的原始顺序做骨架，
+        // 只替换目标条目的 defaultModel，否则会把名称序持久化、连带改掉 API 设置页的卡片顺序。
+        const stored = loadApiConfigs();
+        const nextStored = stored.map(api => api.id === activeApiConfig.id ? { ...api, defaultModel: model } : api);
+        saveApiConfigs(nextStored);
+        setApiConfigs(sortApiConfigsByName(nextStored));
         setModelStatus({ success: true, message: `已选择模型：${model}` });
-    }, [activeApiConfig, apiConfigs]);
+    }, [activeApiConfig]);
 
     const updateImageBinding = (imageConfigId?: string) => {
         if (scope === "global") {
@@ -361,7 +366,9 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                     ? payload.data.map((item: { id?: string }) => String(item.id || "")).filter(Boolean)
                     : [];
             if (models.length === 0) throw new Error("接口没有返回可用模型");
-            setFetchedModels(previous => ({ ...previous, [activeApiConfig.id]: models }));
+            // 模型 ID 全为 ASCII，用自然序（numeric）即可，不引入 zh-CN
+            const ordered = Array.from(new Set(models)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            setFetchedModels(previous => ({ ...previous, [activeApiConfig.id]: ordered }));
             setModelStatus({ success: true, message: `已拉取 ${models.length} 个模型` });
         } catch (error) {
             setModelStatus({ success: false, message: `拉取失败：${error instanceof Error ? error.message : String(error)}` });

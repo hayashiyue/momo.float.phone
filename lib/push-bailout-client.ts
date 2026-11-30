@@ -619,13 +619,28 @@ export async function refreshScheduledBailouts(): Promise<void> {
     }
 }
 
-/** 安装刷新钩子：切后台时 + 启动后一次。 */
+let bailoutRefreshTimer: number | null = null;
+const BAILOUT_REFRESH_DEBOUNCE_MS = 2_500;
+
+function scheduleBailoutRefresh(): void {
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    if (bailoutRefreshTimer !== null) window.clearTimeout(bailoutRefreshTimer);
+    bailoutRefreshTimer = window.setTimeout(() => {
+        bailoutRefreshTimer = null;
+        void refreshScheduledBailouts();
+    }, BAILOUT_REFRESH_DEBOUNCE_MS);
+}
+
+/**
+ * 安装刷新钩子：只监听定时唤醒排期的实际变更。
+ * 严禁在 document.hidden 切后台瞬间调用 refreshScheduledBailouts()——每条 arm 都要
+ * 完整组装一次提示词快照，切后台那一刹那正是前台生成与流式吐字的时间窗，
+ * 同步组装会直接把主线程压满（表现为切后台卡死、回来闪退）。
+ * 也严禁开机 20 秒无条件全量重刷所有角色预约单：既撞用户开始操作界面，也白烧云端额度。
+ */
 export function installScheduledBailoutRefresher(): void {
     if (typeof window === "undefined") return;
-    document.addEventListener("visibilitychange", () => {
-        if (document.hidden) void refreshScheduledBailouts();
-    });
-    window.setTimeout(() => { void refreshScheduledBailouts(); }, 20_000);
+    window.addEventListener("timed-wake-schedules-updated", scheduleBailoutRefresh);
 }
 
 /** 撤销追问兜底预约：带 count 只撤该轮的精确键，不带则撤该会话全部。 */

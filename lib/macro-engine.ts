@@ -104,6 +104,9 @@ export class MacroEngine {
 
     /** Main entry: iteratively expand all macros (innermost first). */
     expand(text: string): string {
+        // 入口短路：绝大多数文本（普通消息、不含宏的预设/世界书片段）根本没有 "{{"，
+        // 直接返回可省掉最多 50 轮全量正则扫描。
+        if (!text.includes("{{")) return text;
         const MAX_ITERATIONS = 50;
         let result = text;
         for (let i = 0; i < MAX_ITERATIONS; i++) {
@@ -339,6 +342,9 @@ export class MacroEngine {
 
 /** Post-process: remove {{trim}} sentinels and surrounding newlines. */
 export function postProcessTrim(text: string): string {
+    // 入口短路：没有 trim 哨兵就直接返回。原正则因 \n* 开头无法走首字符跳转，
+    // 对每条预设/世界书都是线性全文扫描。
+    if (!text.includes("\x00TRIM\x00")) return text;
     // Remove trim sentinels along with any surrounding newlines
     return text.replace(/\n*\x00TRIM\x00\n*/g, "");
 }

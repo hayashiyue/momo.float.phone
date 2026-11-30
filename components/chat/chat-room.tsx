@@ -137,6 +137,11 @@ function isCallSysMsg(msg: ChatMessage): boolean {
     return CALL_SYS_RE.test(msg.content);
 }
 /** Returns the effective UI role: call messages render as "system" regardless of stored role */
+// 流式预览最小提交间隔（毫秒）。历经 80 → 120 → 180：更短的间隔仍会把主线程占满，
+// 点「停止生成」的 click 排不进事件循环。rAF 负责合并同一帧的多次增量，
+// 本常量负责跨帧降频，两者叠加才是完整的双重限频。
+const STREAM_PREVIEW_MIN_INTERVAL_MS = 180;
+
 const ACTION_MEDIA_TYPES = new Set(["poke", "accept_red_packet", "decline_red_packet", "accept_transfer", "decline_transfer", "accept_payment_request", "decline_payment_request", "group_admin_notice"]);
 // 拍一拍/群管理通知/通话留痕渲染成灰色系统小字，没有 💭 面板入口——
 // 状态栏/内心独白/状态值挂上去会被显示层吞掉，挂载时必须跳过它们
@@ -151,6 +156,10 @@ function uiRole(msg: ChatMessage): string {
 }
 
 function isChatRoomElementVisible(element: HTMLElement | null): boolean {
+    // 后台短路放在最前面：页面在后台时直接返回，连 getBoundingClientRect 与
+    // getComputedStyle 都不做。这两个调用会强制同步重排，放在高频回调的热路径上
+    // 会把主线程持续占满（表现为生成时点任何按钮都没反应，紧接着闪退）。
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
     if (!element || !element.isConnected) return false;
     const rect = element.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
@@ -1528,6 +1537,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     const scrollRef = useRef<HTMLDivElement>(null);
     const mountedRef = useRef(true);
     const isGeneratingRef = useRef(false);
+    // 流式预览最小提交间隔：预览每次都要对「全部累积文本」跑一遍 cleanStreamText
+    // （十余条正则），60fps 全文扫描足以压死主线程。被丢弃的增量不丢——已累加在
+    // streamAccumRef，下一帧一起渲染，观感仍是连续打字。
+    const streamPreviewRenderedAtRef = useRef(0);
     const visibleMessagesRef = useRef<ChatMessage[]>([]);
     const hasMoreRef = useRef(false);
     const offlineGenerationInputRef = useRef("");
@@ -2698,7 +2711,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     continue;
                 }
                 if (part.mediaType === "group_admin_notice") {
-                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
+                    // 切后台瞬间跳过 800ms 延迟直接落库：iOS 会冻结后台页面的定时器，
+                // 逐条等待会把整套保存流程卡在后台直到回前台。
+                if (!isFirst && !revealOptions?.instantReveal
+                    && !(typeof document !== "undefined" && document.visibilityState === "hidden")) {
+                    await abortableDelay(800, guard?.signal);
+                }
                     throwIfGenerationStopped(guard);
                     const applied = applyAIGroupAdminAction(r.characterId, part.mediaData);
                     if (!applied) continue; // 无权限/名字不合法：整个标签静默丢弃
@@ -2726,7 +2744,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                 if (part.mediaType === "poke") {
                     const pokeSender = (part.mediaData?.pokeSender === "我" ? r.characterName : part.mediaData?.pokeSender) || r.characterName;
                     const pokeTarget = part.mediaData?.pokeTarget || "某人";
-                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
+                    // 切后台瞬间跳过 800ms 延迟直接落库：iOS 会冻结后台页面的定时器，
+                // 逐条等待会把整套保存流程卡在后台直到回前台。
+                if (!isFirst && !revealOptions?.instantReveal
+                    && !(typeof document !== "undefined" && document.visibilityState === "hidden")) {
+                    await abortableDelay(800, guard?.signal);
+                }
                     throwIfGenerationStopped(guard);
                     isFirst = false;
                     const msg = pushChatMessage({
@@ -2752,7 +2775,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     });
                     continue;
                 }
-                if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
+                // 切后台瞬间跳过 800ms 延迟直接落库：iOS 会冻结后台页面的定时器，
+                // 逐条等待会把整套保存流程卡在后台直到回前台。
+                if (!isFirst && !revealOptions?.instantReveal
+                    && !(typeof document !== "undefined" && document.visibilityState === "hidden")) {
+                    await abortableDelay(800, guard?.signal);
+                }
                 throwIfGenerationStopped(guard);
                 isFirst = false;
                 const attachHere = !attachedState && canCarryFoldedPanel(part);
@@ -3305,15 +3333,19 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             messageDrafts.forEach(publishVisibleMessage);
         } else {
             publishVisibleMessage(messageDrafts[0]);
+            // 切后台瞬间跳过逐条 800ms 延迟：iOS 会冻结后台页面的定时器，
+            // 逐条等待会把整套保存流程卡在后台直到回前台。
+            const skipStagger = typeof document !== "undefined" && document.visibilityState === "hidden";
             for (let i = 1; i < messageDrafts.length; i++) {
-                await abortableDelay(800, options?.signal);
+                if (!skipStagger) await abortableDelay(800, options?.signal);
                 throwIfGenerationStopped(options);
                 publishVisibleMessage(messageDrafts[i]);
             }
         }
+        // 文字落库后立即释放 isGenerating，不再死等全部图片生成完毕。
+        // 生图常十几秒到几十秒，死等期间按钮停在「停止」，发不出下一条消息。
         if (imageReplacementTasks.length > 0) {
-            await Promise.allSettled(imageReplacementTasks);
-            throwIfGenerationStopped(options);
+            void Promise.allSettled(imageReplacementTasks);
         }
         void processChatAutomation(automaticActions,responseBatchId);
         return { hasVisible: true, stateValues, triggerCall, hasDecline };
@@ -3589,11 +3621,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         onStreamDelta: (delta) => {
                             if (!isCurrentGeneration()) return;
                             streamAccumRef.current += delta;
+                            // 最小间隔门槛放在 rAF 之前（群聊原本只有 rAF、没有最小间隔，
+                            // 等于 60fps 每帧对整段累积文本重跑 parseGroupChatResponse + cleanStreamText）
+                            if (Date.now() - streamPreviewRenderedAtRef.current < STREAM_PREVIEW_MIN_INTERVAL_MS) return;
                             // 群聊全文解析较重：合并到 rAF 下一帧执行，避免一帧多段增量重复解析
                             if (streamParseFrameRef.current) return;
                             streamParseFrameRef.current = window.requestAnimationFrame(() => {
                                 streamParseFrameRef.current = 0;
                                 if (!isCurrentGeneration()) return;
+                                streamPreviewRenderedAtRef.current = Date.now();
                                 const nameToId = new Map(groupCharacters.map(item => [item.name, item.id]));
                                 const rawParts = parseGroupChatResponse(streamAccumRef.current, nameToId);
                                 const parts = rawParts
@@ -3637,11 +3673,15 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                         onStreamDelta: (delta) => {
                             if (!isCurrentGeneration()) return;
                             streamAccumRef.current += delta;
+                            // 最小间隔门槛放在 rAF 之前：每个 SSE 碎片先过一次廉价的布尔与
+                            // 时间判断，只有少数碎片能进到 rAF 里做全文净化。
+                            if (Date.now() - streamPreviewRenderedAtRef.current < STREAM_PREVIEW_MIN_INTERVAL_MS) return;
                             // 预览更新合并到 rAF 下一帧：每帧最多一次全文净化+setState，避免高频增量卡顿
                             if (streamParseFrameRef.current) return;
                             streamParseFrameRef.current = window.requestAnimationFrame(() => {
                                 streamParseFrameRef.current = 0;
                                 if (!isCurrentGeneration()) return;
+                                streamPreviewRenderedAtRef.current = Date.now();
                                 setStreamPreview({ texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) });
                             });
                         },
@@ -4109,9 +4149,10 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     appTags: theaterMode ? ["group_chat"] : undefined,
                 });
                 if (!isCurrentGeneration()) return;
+                // 文字落库后立即释放 isGenerating，不再死等全部图片生成完毕。
+                // 生图常十几秒到几十秒，死等期间按钮停在「停止」，发不出下一条消息。
                 if (streamedImageReplacementTasks.length > 0) {
-                    await Promise.allSettled(streamedImageReplacementTasks);
-                    throwIfGenerationStopped(generationGuard);
+                    void Promise.allSettled(streamedImageReplacementTasks);
                 }
                 await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: isSessionStreamingEnabled(session, true) });
             } else {
@@ -4128,11 +4169,14 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     onStreamDelta: (delta) => {
                         if (!isCurrentGeneration()) return;
                         streamAccumRef.current += delta;
+                        // 最小间隔门槛放在 rAF 之前（见 runManagedGeneration 内同款注释）
+                        if (Date.now() - streamPreviewRenderedAtRef.current < STREAM_PREVIEW_MIN_INTERVAL_MS) return;
                         // 预览更新合并到 rAF 下一帧：每帧最多一次全文净化+setState，避免高频增量卡顿
                         if (streamParseFrameRef.current) return;
                         streamParseFrameRef.current = window.requestAnimationFrame(() => {
                             streamParseFrameRef.current = 0;
                             if (!isCurrentGeneration()) return;
+                            streamPreviewRenderedAtRef.current = Date.now();
                             setStreamPreview({ texts: splitStreamPreviewSegments(cleanStreamText(stripForcedStoryPreview(streamAccumRef.current), { stripXmlTags: streamPreviewTagConfig.online, stripLiterals: streamPreviewTagConfig.stripTexts })) });
                         });
                     },

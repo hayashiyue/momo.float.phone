@@ -225,7 +225,8 @@ function QaCommitCard({ msg }: { msg: QaMsg }) {
 // ── 消息渲染 ─────────────────────────────────────────
 
 // 工具调用行：折叠的单行摘要，点开展开参数与结果（Claude Code 风格）
-function QaToolRow({ tool }: { tool: QaToolStatus }) {
+// memo：流式期间每次增量都重渲父组件，工具行本身不变时不必跟着重跑
+const QaToolRow = memo(function QaToolRow({ tool }: { tool: QaToolStatus }) {
   const [open, setOpen] = useState(false);
   // 「电脑文件 op=send」的结果里带文件卡标记：卡片常显，标记从结果文本中剥离
   const { text: resultText, file } = parseQaFileMarker(tool.result || "");
@@ -265,7 +266,7 @@ function QaToolRow({ tool }: { tool: QaToolStatus }) {
       {file && <QaFileCard file={file} />}
     </div>
   );
-}
+});
 
 // 已完成文本的 Markdown 渲染：memo 缓存——流式期间每次增量都全文重排 remark 是
 // 低端机 WebView OOM 崩溃的主因（几万字 × 每秒多次解析）。文本不变就不重渲。
@@ -433,7 +434,9 @@ const QaMessageItem = memo(function QaMessageItem({
 
 // ── 会话抽屉 ─────────────────────────────────────────
 
-function QaSessionDrawer({
+// memo：抽屉关闭时父组件每次快照变化都会重渲，这里靠 memo 挡掉；
+// open === false 时由调用方直接不渲染本组件（见下方使用处）。
+const QaSessionDrawer = memo(function QaSessionDrawer({
   sessions,
   activeId,
   onSelect,
@@ -552,7 +555,7 @@ function QaSessionDrawer({
       </div>
     </aside>
   );
-}
+});
 
 // ── 工坊配置面板 ─────────────────────────────────────
 

@@ -62,6 +62,7 @@ import {
     ensureSettingsStorageHydrated,
 } from "@/lib/settings-storage";
 import { getActiveImageGenerationBindingId, getImageGenerationBindingOptions } from "@/lib/image-generation-binding";
+import { compareLabelAsciiFirst, loadApiSortMode, sortApiConfigsByName } from "@/lib/api-groups";
 import { hydrateKvDb } from "@/lib/kv-db";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { loadCharacters } from "@/lib/character-storage";
@@ -133,14 +134,20 @@ export function BindingManager() {
     const [showCharacterPicker, setShowCharacterPicker] = useState(false);
     const [isLoaded, setIsLoaded] = useState(false);
 
+    // 排序是纯展示：仅按当前排序模式重排下拉选项，不动任何存储顺序
+    const sortOptions = <T extends { name?: string }>(items: T[]): T[] => {
+        if (loadApiSortMode() === "time") return [...items];
+        return [...items].sort((a, b) => compareLabelAsciiFirst(a.name || "", b.name || ""));
+    };
+
     const reloadData = () => {
-        setApiConfigs(loadApiConfigs());
+        setApiConfigs(sortApiConfigsByName(loadApiConfigs()));
         setImageSettings(loadImageGenerationSettings());
-        setVoiceConfigs(loadVoiceConfigs());
-        setPresets(loadPresets());
-        setWorldBooks(loadWorldBooks());
-        setRegexes(loadRegexes());
-        setIdentities(loadUserIdentities());
+        setVoiceConfigs(sortOptions(loadVoiceConfigs()));
+        setPresets(sortOptions(loadPresets()));
+        setWorldBooks(sortOptions(loadWorldBooks()));
+        setRegexes(sortOptions(loadRegexes()));
+        setIdentities(sortOptions(loadUserIdentities()));
     };
 
     useEffect(() => {

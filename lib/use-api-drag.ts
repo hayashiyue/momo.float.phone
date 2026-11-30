@@ -1,0 +1,112 @@
+// lib/use-api-drag.ts
+// API 卡片长按拖拽归组：长按 260ms 激活拖拽幽灵浮层，松手时若落在
+// 带 [data-api-drop-group] 的文件夹区域上，则把该 API 移入该文件夹。
+// 纯指针事件实现，不依赖外部 DnD 库；拖拽期间只改 transform，保 60fps。
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+const LONG_PRESS_MS = 260;
+
+export type ApiDragState = {
+    configId: string;
+    pointerId: number;
+    /** 浮层左上角坐标（视口） */
+    x: number;
+    y: number;
+    label: string;
+} | null;
+
+export type UseApiDragOptions = {
+    /** 拖拽落点变化：groupId = undefined 表示拖到「未分组」区域 */
+    onDrop: (configId: string, groupId: string | undefined) => void;
+};
+
+function findDropGroupId(target: EventTarget | null): string | undefined | null {
+    if (!(target instanceof Element)) return null;
+    const zone = target.closest("[data-api-drop-group]");
+    if (!zone) return null;
+    const id = zone.getAttribute("data-api-drop-group");
+    return id === "" ? undefined : id;
+}
+
+export function useApiDrag({ onDrop }: UseApiDragOptions) {
+    const [drag, setDrag] = useState<ApiDragState>(null);
+    const longPressTimer = useRef<number | null>(null);
+    const startPoint = useRef<{ x: number; y: number } | null>(null);
+    const activeId = useRef<string | null>(null);
+    const onDropRef = useRef(onDrop);
+    onDropRef.current = onDrop;
+
+    const clearTimer = useCallback(() => {
+        if (longPressTimer.current !== null) {
+            window.clearTimeout(longPressTimer.current);
+            longPressTimer.current = null;
+        }
+    }, []);
+
+    const finish = useCallback((committed: boolean) => {
+        clearTimer();
+        const id = activeId.current;
+        activeId.current = null;
+        startPoint.current = null;
+        setDrag(null);
+        if (committed && id) onDropRef.current(id, undefined);
+    }, [clearTimer]);
+
+    const onPointerDown = useCallback((configId: string, label: string) => (event: React.PointerEvent) => {
+        if (event.button !== 0 && event.pointerType === "mouse") return;
+        activeId.current = configId;
+        startPoint.current = { x: event.clientX, y: event.clientY };
+        clearTimer();
+        longPressTimer.current = window.setTimeout(() => {
+            longPressTimer.current = null;
+            const point = startPoint.current;
+            if (!point) return;
+            setDrag({
+                configId,
+                pointerId: event.pointerId,
+                x: point.x,
+                y: point.y,
+                label,
+            });
+        }, LONG_PRESS_MS);
+    }, [clearTimer]);
+
+    const onPointerMove = useCallback((event: React.PointerEvent) => {
+        if (activeId.current === null) return;
+        const start = startPoint.current;
+        // 未激活前移动超过阈值即取消长按（视为普通滚动）
+        if (!drag && start) {
+            const dx = event.clientX - start.x;
+            const dy = event.clientY - start.y;
+            if (dx * dx + dy * dy > 100) {
+                clearTimer();
+                activeId.current = null;
+                startPoint.current = null;
+                return;
+            }
+        }
+        if (!drag) return;
+        setDrag(prev => (prev ? { ...prev, x: event.clientX, y: event.clientY } : prev));
+    }, [clearTimer, drag]);
+
+    const onPointerUp = useCallback((event: React.PointerEvent) => {
+        if (!drag) {
+            clearTimer();
+            activeId.current = null;
+            startPoint.current = null;
+            return;
+        }
+        const groupId = findDropGroupId(event.target);
+        const id = activeId.current;
+        clearTimer();
+        activeId.current = null;
+        startPoint.current = null;
+        setDrag(null);
+        if (id && groupId !== null) onDropRef.current(id, groupId);
+    }, [clearTimer, drag]);
+
+    useEffect(() => clearTimer, [clearTimer]);
+
+    return { drag, onPointerDown, onPointerMove, onPointerUp };
+}

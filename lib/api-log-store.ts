@@ -24,14 +24,14 @@ export type DebugInfo = {
 // 底层调用日志环容量。原为 50：聊天请求与 18 处 simpleLLMCall 后台调用（记忆总结、
 // NPC 生成、剧情、地图等）共享一个环，用户想看自己刚才那次聊天时很容易已被后台调用
 // 挤掉，因此扩容；配合单条截断与体积预算控制总占用。
-const MAX_API_LOGS = 150;
+const MAX_API_LOGS = 40;
 // 工坊环容量：只有答疑引擎写入，量小，维持原值。
-const MAX_QA_API_LOGS = 50;
+const MAX_QA_API_LOGS = 30;
 // 单环序列化字符预算：超预算时从最旧开始丢弃，控制 IndexedDB 常驻体积与序列化开销。
 // 原为 2MB：特调对局一次调用带整段历史，单条日志逼近 100K，二十来轮就把预算塞满，
 // 把普通聊天、记忆总结这些小记录全挤出去，来源过滤里只剩一个角色。提到 8MB 能装
 // 八十来条这样的大记录；存在 IndexedDB 里，这个量级没有压力。
-const MAX_API_LOGS_SERIALIZED_CHARS = 8 * 1024 * 1024;
+const MAX_API_LOGS_SERIALIZED_CHARS = 1.5 * 1024 * 1024;
 const MAX_QA_LOGS_SERIALIZED_CHARS = 1024 * 1024;
 // 单条文本截断上限：记忆总结类调用的完整 prompt 动辄几十 KB，写日志前先截断，
 // 控制每次 push 的 parse/stringify 写放大与常驻体积。
@@ -47,16 +47,41 @@ const QA_LOGS_KEY = "ai_phone_qa_api_logs_v1";
 registerKvMigration(API_LOGS_KEY);
 registerKvMigration(QA_LOGS_KEY);
 
+// 内存缓存：读命中就不再 JSON.parse 整环；写只改内存并防抖落盘，
+// 避免工坊/聊天每次工具调用结束同步 parse + stringify 数百 KB 阻塞主线程。
+const _logsMemoryCache = new Map<string, DebugInfo[]>();
+const _flushTimers = new Map<string, number>();
+const LOG_FLUSH_DEBOUNCE_MS = 400;
+
 function _loadLogs(key: string): DebugInfo[] {
+    const cached = _logsMemoryCache.get(key);
+    if (cached) return cached;
     try {
         const raw = typeof window !== "undefined" ? kvGet(key) : null;
-        if (!raw) return [];
+        if (!raw) {
+            _logsMemoryCache.set(key, []);
+            return [];
+        }
         const parsed: unknown = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed as DebugInfo[] : [];
+        const logs = Array.isArray(parsed) ? parsed as DebugInfo[] : [];
+        _logsMemoryCache.set(key, logs);
+        return logs;
     } catch { return []; }
 }
+
+function _flushLogs(key: string, logs: DebugInfo[]): void {
+    const timer = _flushTimers.get(key);
+    if (timer !== undefined) window.clearTimeout(timer);
+    _flushTimers.set(key, window.setTimeout(() => {
+        _flushTimers.delete(key);
+        try { kvSet(key, JSON.stringify(logs)); } catch { /* 日志失败不影响主流程 */ }
+    }, LOG_FLUSH_DEBOUNCE_MS));
+}
+
 function _saveLogs(key: string, logs: DebugInfo[]): void {
-    try { kvSet(key, JSON.stringify(logs)); } catch { /* 日志失败不影响主流程 */ }
+    _logsMemoryCache.set(key, logs);
+    if (typeof window === "undefined") return;
+    _flushLogs(key, logs);
 }
 
 function truncateForLog(text: string, limit: number): string {
@@ -125,12 +150,22 @@ function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedCh
     return newestFirst.reverse();
 }
 
+function _clearLogs(key: string): void {
+    const timer = _flushTimers.get(key);
+    if (timer !== undefined) {
+        window.clearTimeout(timer);
+        _flushTimers.delete(key);
+    }
+    _logsMemoryCache.set(key, []);
+    try { kvRemove(key); } catch { /* ignore */ }
+}
+
 export function getApiLogs(): DebugInfo[] { return _loadLogs(API_LOGS_KEY); }
-export function clearApiLogs(): void { try { kvRemove(API_LOGS_KEY); } catch { } }
+export function clearApiLogs(): void { _clearLogs(API_LOGS_KEY); }
 
 /** 工坊专用调用记录（仅工坊 UI 读取，与底层日志完全隔离）。 */
 export function getQaApiLogs(): DebugInfo[] { return _loadLogs(QA_LOGS_KEY); }
-export function clearQaApiLogs(): void { try { kvRemove(QA_LOGS_KEY); } catch { } }
+export function clearQaApiLogs(): void { _clearLogs(QA_LOGS_KEY); }
 
 /** 追加一条调用日志（id/timestamp 自动生成、超限文本截断），超出数量/体积上限时裁掉最旧的记录。 */
 export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {

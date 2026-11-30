@@ -10,6 +10,7 @@ import {
     loadChatMessages,
     pushChatMessage,
     loadAllFollowUpSchedules,
+    loadFollowUpSchedule,
     saveFollowUpSchedule,
     clearFollowUpSchedule,
     updateMessageMediaStatus,
@@ -96,6 +97,58 @@ const backgroundReplyFiringSet = new Set<string>();
 const backgroundGeneratingSessions = new Set<string>();
 const cancelledBackgroundSessions = new Set<string>();
 const backgroundAbortControllers = new Map<string, AbortController>();
+
+// ── 兜底挂单防抖 ──────────────────────────────────────
+// armFollowUpBailout / armIdleReconnectBailout 内部都是完整 buildChatPromptMessages
+// + buildProviderRequest + 800KB 级 JSON 序列化，属于重活。它们原本被安排在
+// 「用户刚发完消息」或「角色刚回复完」的时间窗，正好与前台流式吐字、工具轮次撞车，
+// 形成「不卡—卡—不卡」的周期卡顿。这里统一收敛成防抖 + 双守卫。
+const followUpArmTimers = new Map<string, number>();
+const idleArmTimers = new Map<string, number>();
+const FOLLOWUP_ARM_DEBOUNCE_MS = 2_500;
+const IDLE_ARM_DEBOUNCE_MS = 45_000;
+const IDLE_ARM_MAX_ATTEMPTS = 3;
+const idleArmAttempts = new Map<string, number>();
+
+function clearFollowUpArmTimer(sessionId: string): void {
+    const timer = followUpArmTimers.get(sessionId);
+    if (timer !== undefined) {
+        window.clearTimeout(timer);
+        followUpArmTimers.delete(sessionId);
+    }
+}
+
+function clearIdleArmTimer(sessionId: string): void {
+    const timer = idleArmTimers.get(sessionId);
+    if (timer !== undefined) {
+        window.clearTimeout(timer);
+        idleArmTimers.delete(sessionId);
+    }
+}
+
+/** 冷场重连重挂：45 秒防抖，触发前校验页面可见、非生成中、该轮排期仍在 */
+function scheduleIdleReconnectArm(sessionId: string): void {
+    clearIdleArmTimer(sessionId);
+    const timer = window.setTimeout(() => {
+        idleArmTimers.delete(sessionId);
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+        if (firingSet.has(sessionId) || backgroundGeneratingSessions.has(sessionId)) {
+            // 正在生成：顺延一轮，最多 3 次，避免无限重试
+            const attempts = (idleArmAttempts.get(sessionId) ?? 0) + 1;
+            if (attempts >= IDLE_ARM_MAX_ATTEMPTS) {
+                idleArmAttempts.delete(sessionId);
+                return;
+            }
+            idleArmAttempts.set(sessionId, attempts);
+            scheduleIdleReconnectArm(sessionId);
+            return;
+        }
+        idleArmAttempts.delete(sessionId);
+        const rule = loadIdleReconnectRules().find(item => item.sessionId === sessionId);
+        if (rule) void armIdleReconnectBailout({ ...rule, consecutiveCount: 0 });
+    }, IDLE_ARM_DEBOUNCE_MS);
+    idleArmTimers.set(sessionId, timer);
+}
 
 function beginBackgroundApiRun(sessionId: string): AbortController {
     backgroundAbortControllers.get(sessionId)?.abort();
@@ -229,8 +282,19 @@ export function scheduleFollowUp(sessionId: string, count: number, stateValues?:
     const fireAt = Date.now() + delaySec * 1000;
     console.log(`[FollowUp] Anxiety-driven: value=${anxietyEntry.value}, delay=${delaySec}s, session=${sessionId}, count=${count}`);
     saveFollowUpSchedule({ sessionId, fireAt, count, delaySec });
-    // 离线推送兜底：把本轮追问的完整请求快照预约到服务端，App 被杀时由服务端接管
-    void armFollowUpBailout(sessionId, count, delaySec, fireAt);
+    // 离线推送兜底：把本轮追问的完整请求快照预约到服务端，App 被杀时由服务端接管。
+    // 防抖 2.5 秒：每条回复都白跑一次全量组装，正好与前台流式吐字撞车。
+    // 触发前校验页面可见、非生成中、且该轮排期仍在（防抖期间用户已回复或取消就不该再挂）。
+    clearFollowUpArmTimer(sessionId);
+    const armTimer = window.setTimeout(() => {
+        followUpArmTimers.delete(sessionId);
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+        if (firingSet.has(sessionId) || backgroundGeneratingSessions.has(sessionId)) return;
+        const latest = loadFollowUpSchedule(sessionId);
+        if (!latest || latest.fireAt !== fireAt) return;
+        void armFollowUpBailout(sessionId, count, delaySec, fireAt);
+    }, FOLLOWUP_ARM_DEBOUNCE_MS);
+    followUpArmTimers.set(sessionId, armTimer);
 }
 
 export async function requestBackgroundChatReply(sessionId: string): Promise<{ ok: boolean; skipped?: string }> {
@@ -318,9 +382,20 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
 export function cancelFollowUp(sessionId: string) {
     clearFollowUpSchedule(sessionId);
     cancelFollowUpBailout(sessionId);
-    // 用户发了消息：冷场重连计数清零，按新周期重挂服务端预约
+    // 用户发了消息：只撤掉冷场重连的云端旧单，绝不在这里同步抢跑组装。
+    // chat-room.tsx 的 handleSendText 在 pushChatMessage 之前就调用本函数，此刻新消息
+    // 尚未落库，读到的历史最后一句仍是上一条；用这份落后历史组装快照既会让 AI 到点
+    // 重说旧话题，又是纯同步重活，与紧接着的前台生成撞在同一时间窗口。
+    // 重挂统一交给 scheduleIdleReconnectArm（45 秒防抖 + 生成/后台守卫）。
     const idleRule = resetIdleReconnectForSession(sessionId);
-    if (idleRule) void armIdleReconnectBailout({ ...idleRule, consecutiveCount: 0 });
+    if (idleRule) {
+        void cancelBailoutPrefix(`idle:${idleRule.id}:`);
+        // 重挂延后到 45 秒防抖之后：此刻新消息尚未落库，立即组装会拿到落后历史。
+        // 注意必须放在这里（而不是等 scheduleFollowUp 的焦虑度早退之后）——
+        // 绝大多数正常聊天没有状态栏或焦虑值低于阈值，scheduleFollowUp 会中途 return，
+        // 若只在末尾重挂，冷场重连永远等不到，而云端旧单已被撤掉，功能会彻底瘫痪。
+        scheduleIdleReconnectArm(sessionId);
+    }
     // If an API call is already in-flight, mark it for cancellation
     if (firingSet.has(sessionId)) {
         cancelledWhileFiring.add(sessionId);

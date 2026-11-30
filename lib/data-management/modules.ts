@@ -108,6 +108,12 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_qa_feedback_v1",
           "ai_phone_qa_github_v1",
           "ai_phone_media_maintenance_config_v1",
+          "ai_phone_api_groups_v1",
+          "ai_phone_api_sort_mode_v1",
+          "ai_phone_qa_context_budget_chars",
+          "ai_phone_qa_page_chars",
+          "ai_phone_qa_max_output_tokens",
+          "ai_phone_qa_max_rounds",
         ],
       },
       {

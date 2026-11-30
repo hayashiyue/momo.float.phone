@@ -2,6 +2,7 @@ import { callQaAgent, compactQaContext, formatQaErrorMessage, type QaContextEntr
 import { QA_TOOLS, formatQaToolSubtitle, type QaCreatedContent, type QaProposedCommit } from "./qa-agent-tools";
 import { loadQaGithubConfig } from "./qa-github";
 import { commitQaFiles, revertQaCommit, type QaCommitResult } from "./qa-github-write";
+import { kvGet, kvRemove, kvSet, registerKvMigration } from "./kv-db";
 
 // ── 答疑 App 会话存储 ─────────────────────────────────
 // 模式与 mascot-chat-store 一致：裸 IndexedDB + 模块级单例 + subscribe/snapshot。
@@ -95,26 +96,37 @@ export type QaChatSnapshot = {
 };
 
 // ── 上下文预算与压缩 ──
-// 预算按字符估算（中文 ≈1 字符/角标 token 量级）。可用 localStorage
-// 键 ai_phone_qa_context_budget_chars 覆盖（调参/测试用）。
+// 预算按字符估算（中文 ≈1 字符/角标 token 量级）。走 kv-db + registerKvMigration，
+// 并在 data-management/modules.ts 的 settings 主模块登记键名——否则「缓存与未分类数据」
+// 的 includeAll 清理会把它扫走，用户调过的上限会自己变回默认值。
 const DEFAULT_CONTEXT_BUDGET_CHARS = 1_000_000;
+const QA_CONTEXT_BUDGET_KEY = "ai_phone_qa_context_budget_chars";
+registerKvMigration(QA_CONTEXT_BUDGET_KEY);
 
 function getContextBudget(): number {
     try {
-        const raw = Number(localStorage.getItem("ai_phone_qa_context_budget_chars"));
-        if (Number.isFinite(raw) && raw >= 2_000 && raw <= 2_000_000) return Math.floor(raw);
+        const raw = kvGet(QA_CONTEXT_BUDGET_KEY) ?? localStorage.getItem(QA_CONTEXT_BUDGET_KEY);
+        const value = Number(raw);
+        if (Number.isFinite(value) && value >= 2_000 && value <= 2_000_000) return Math.floor(value);
     } catch {
         // ignore
     }
     return DEFAULT_CONTEXT_BUDGET_CHARS;
 }
 
+// 每条 entry 的字符数缓存：emit() 每次都要对整段上下文求和，其中 toolCalls 分支
+// 要 JSON.stringify(call.args)，条目上千时每轮生成就是上百次序列化。
+const _entryCharsMemo = new WeakMap<object, number>();
+
 function entryChars(entry: QaContextEntry): number {
+    const cached = _entryCharsMemo.get(entry);
+    if (cached !== undefined) return cached;
     let total = entry.content.length;
     for (const file of entry.files ?? []) total += file.name.length + file.content.length;
     for (const call of entry.toolCalls ?? []) {
         total += call.name.length + JSON.stringify(call.args ?? {}).length;
     }
+    _entryCharsMemo.set(entry, total);
     return total;
 }
 
@@ -160,14 +172,19 @@ export function getQaContextBudgetChars(): number {
 /** 设置上下文预算（null = 恢复默认）；立即刷新进度条 */
 export function setQaContextBudgetChars(chars: number | null): void {
     try {
-        if (chars == null) localStorage.removeItem("ai_phone_qa_context_budget_chars");
-        else {
+        if (chars == null) {
+            kvRemove(QA_CONTEXT_BUDGET_KEY);
+            try { localStorage.removeItem(QA_CONTEXT_BUDGET_KEY); } catch { /* ignore */ }
+        } else {
             const clamped = Math.min(QA_CONTEXT_BUDGET_MAX, Math.max(QA_CONTEXT_BUDGET_MIN, Math.floor(chars)));
-            localStorage.setItem("ai_phone_qa_context_budget_chars", String(clamped));
+            kvSet(QA_CONTEXT_BUDGET_KEY, String(clamped));
+            try { localStorage.setItem(QA_CONTEXT_BUDGET_KEY, String(clamped)); } catch { /* ignore */ }
         }
     } catch {
         // ignore
     }
+    // 必须用 emit() 而非 emit(true)：contextUsage 是「已用/预算」比值，
+    // 要按新分母重算才会更新进度条。
     emit();
 }
 
@@ -259,42 +276,71 @@ function openQaDb(): IDBOpenDBRequest {
     return request;
 }
 
-function emit() {
+// skipUsage = true 时沿用上次的 contextUsage，跳过对整段上下文的全量字符求和。
+// 流式吐字阶段每个网络包都会走到这里，预算 100 万字符、条目上千时这一遍并不便宜。
+function emit(skipUsage = false) {
     snapshot = {
         sessions,
         activeSessionId,
         hydrated,
         isGenerating,
-        contextUsage: contextUsageOf(sessions.find((s) => s.id === activeSessionId) ?? null),
+        contextUsage: skipUsage
+            ? snapshot.contextUsage
+            : contextUsageOf(sessions.find((s) => s.id === activeSessionId) ?? null),
         isCompacting,
     };
     for (const listener of listeners) listener();
 }
 
-function persistState() {
-    if (typeof indexedDB === "undefined") return;
-    try {
-        const request = openQaDb();
-        request.onsuccess = () => {
-            try {
-                const db = request.result;
-                const tx = db.transaction(QA_STORE, "readwrite");
-                const state: PersistedState = { sessions, activeSessionId };
-                tx.objectStore(QA_STORE).put(state, QA_STATE_KEY);
-                tx.oncomplete = () => db.close();
-                tx.onerror = () => db.close();
-            } catch {
-                // 忽略持久化失败，内存态仍可用。
-            }
-        };
-    } catch {
-        // ignore
-    }
+let persistTimer: number | null = null;
+const PERSIST_DEBOUNCE_MS = 400;
+
+function writeQaState(): Promise<void> {
+    return new Promise<void>((resolve) => {
+        if (typeof indexedDB === "undefined") { resolve(); return; }
+        try {
+            const request = openQaDb();
+            request.onsuccess = () => {
+                try {
+                    const db = request.result;
+                    const tx = db.transaction(QA_STORE, "readwrite");
+                    const state: PersistedState = { sessions, activeSessionId };
+                    tx.objectStore(QA_STORE).put(state, QA_STATE_KEY);
+                    tx.oncomplete = () => { db.close(); resolve(); };
+                    tx.onerror = () => { db.close(); resolve(); };
+                } catch {
+                    resolve();
+                }
+            };
+            request.onerror = () => resolve();
+        } catch {
+            resolve();
+        }
+    });
 }
 
-function publish(options?: { persist?: boolean }) {
+/** 防抖落盘：普通流式结束、工具轮次等高频写都走这里 */
+function persistState() {
+    if (typeof indexedDB === "undefined") return;
+    if (persistTimer !== null) window.clearTimeout(persistTimer);
+    persistTimer = window.setTimeout(() => {
+        persistTimer = null;
+        void writeQaState();
+    }, PERSIST_DEBOUNCE_MS);
+}
+
+/** 立即落盘并等待事务完成：用于「应用 / 取消 / 撤销」这类显式状态变更 */
+async function persistStateNow() {
+    if (persistTimer !== null) {
+        window.clearTimeout(persistTimer);
+        persistTimer = null;
+    }
+    await writeQaState();
+}
+
+function publish(options?: { persist?: boolean; skipUsage?: boolean }) {
     if (options?.persist !== false) persistState();
-    emit();
+    emit(options?.skipUsage === true);
 }
 
 export function subscribeQaChat(listener: () => void): () => void {
@@ -535,7 +581,11 @@ export function editAndResendQaMessage(
     return { ok: true };
 }
 
-function updateSession(sessionId: string, updater: (session: QaSession) => QaSession, options?: { persist?: boolean }) {
+function updateSession(
+    sessionId: string,
+    updater: (session: QaSession) => QaSession,
+    options?: { persist?: boolean; skipUsage?: boolean },
+) {
     sessions = sessions
         .map((s) => (s.id === sessionId ? updater(s) : s))
         .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -601,7 +651,17 @@ export async function sendQaMessage(
     isGenerating = true;
     const controller = new AbortController();
     abortController = controller;
-    emit();
+    // 跳过整段上下文的字符累加重算：预算 100 万字符、条目上千时这一遍并不便宜。
+    emit(true);
+    // 让用户气泡先上屏，再做请求体组装与序列化。只用 rAF 会在
+    // 「点完发送立刻切后台」时被 iOS 冻结回调，把整轮永久卡在生成中，
+    // 因此配一个 setTimeout 兜底出口。
+    await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        requestAnimationFrame(() => setTimeout(finish, 60));
+        setTimeout(finish, 60);
+    });
 
     let streamedContent = "";
     let streamedReasoning = "";
@@ -609,22 +669,61 @@ export async function sendQaMessage(
     let segments: QaSegment[] = [];
     let stagedCommit: QaPendingCommit | undefined;
     let lastPaintAt = 0;
-    let lastPaintLength = 0;
+
+    // 纯时间门槛 + 尾随定时器。原条件用的是「增量<64 && 距上次<150ms」——
+    // 模型吐字快时每个网络包增量都 ≥64 字符，&& 为假，节流形同虚设，
+    // 每个包都同步走 updateSession→publish→emit 重渲染整棵工坊 UI；
+    // 吐字慢时又被整段丢弃且没有尾随刷新，画面停在旧状态。
+    const PAINT_MIN_INTERVAL_MS = 120;
+    let paintTimer: number | null = null;
+    let pendingPaint: (() => void) | null = null;
+
+    const flushPaint = () => {
+        paintTimer = null;
+        const run = pendingPaint;
+        pendingPaint = null;
+        if (run) run();
+    };
+
+    const disposePaint = () => {
+        if (paintTimer !== null) {
+            window.clearTimeout(paintTimer);
+            paintTimer = null;
+        }
+        pendingPaint = null;
+    };
 
     const paintAssistant = (patch: Partial<QaMsg>, options?: { persist?: boolean; force?: boolean }) => {
+        const commit = () => {
+            lastPaintAt = Date.now();
+            updateSession(
+                sessionId,
+                (s) => ({
+                    ...s,
+                    updatedAt: Date.now(),
+                    messages: s.messages.map((m) => (m.id === assistantMsg.id ? { ...m, ...patch } : m)),
+                }),
+                // 流式刷新（persist:false）同时跳过 contextUsage 全量求和
+                { persist: options?.persist !== false, skipUsage: options?.persist === false },
+            );
+        };
+        if (options?.force) {
+            // force：清掉挂起的尾随刷新，立即合并刷新
+            disposePaint();
+            commit();
+            return;
+        }
         const now = Date.now();
-        if (!options?.force && streamedContent.length - lastPaintLength < 64 && now - lastPaintAt < 150) return;
-        lastPaintAt = now;
-        lastPaintLength = streamedContent.length;
-        updateSession(
-            sessionId,
-            (s) => ({
-                ...s,
-                updatedAt: Date.now(),
-                messages: s.messages.map((m) => (m.id === assistantMsg.id ? { ...m, ...patch } : m)),
-            }),
-            { persist: options?.persist !== false },
-        );
+        if (now - lastPaintAt < PAINT_MIN_INTERVAL_MS) {
+            // 丢弃本次高频增量不丢内容——已累加在 streamedContent，
+            // 尾随定时器会把最新状态补上，观感仍是连续打字。
+            pendingPaint = commit;
+            if (paintTimer === null) {
+                paintTimer = window.setTimeout(flushPaint, PAINT_MIN_INTERVAL_MS);
+            }
+            return;
+        }
+        commit();
     };
 
     const toolLabel = (name: string): string => QA_TOOLS.find((t) => t.name === name)?.name ?? name;
@@ -765,7 +864,9 @@ export async function sendQaMessage(
                 pendingCommit: stagedCommit,
                 toolDrafting: undefined,
             },
-            { force: true },
+            // 收官这次不要跟着落盘：普通流式结束后防抖落盘会处理，
+            // 这里默认落盘会把数 MB 的整个 state（30 个会话）同步写一遍。
+            { force: true, persist: false },
         );
         // 全自动模式下提交已在工具内完成（commitNow）；这里只兜底处理提交失败留下的待办提案
         if (autoCommit && stagedCommit?.status === "pending" && !stagedCommit.error) {
@@ -807,7 +908,7 @@ export async function sendQaMessage(
             });
             paintAssistant(
                 { content: streamedContent, reasoning: streamedReasoning || undefined, tools: finalTools, segments: finalSegments, aborted: true, toolDrafting: undefined },
-                { force: true },
+                { force: true, persist: false },
             );
         } else {
             // 报错续接：与中断同构——已执行的工具结果保留在上下文，补齐悬空原生调用，
@@ -837,10 +938,12 @@ export async function sendQaMessage(
             });
             paintAssistant(
                 { content: streamedContent, reasoning: streamedReasoning || undefined, tools: finalTools, segments: finalSegments, error: reason, toolDrafting: undefined },
-                { force: true },
+                { force: true, persist: false },
             );
         }
     } finally {
+        // 清掉挂起的尾随刷新：否则本轮结束后定时器会把旧 patch 再刷一次
+        disposePaint();
         isGenerating = false;
         if (abortController === controller) abortController = null;
         emit();
@@ -879,6 +982,9 @@ function patchPendingCommit(sessionId: string, msgId: string, patch: Partial<QaP
             m.id === msgId && m.pendingCommit ? { ...m, pendingCommit: { ...m.pendingCommit, ...patch } } : m,
         ),
     }));
+    // 点「应用 / 取消 / 撤销」是显式状态变更：不等防抖，立即把事务写完，
+    // 否则用户立刻切后台可能丢掉这半步状态。
+    persistStateNow();
 }
 
 function findMsgWithPending(msgId: string): { sessionId: string; pending: QaPendingCommit } | null {

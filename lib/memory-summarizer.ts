@@ -39,6 +39,11 @@ export async function maybeRunSummarization(
     const config = loadMemoryConfig();
     if (!config.autoSummarizeEnabled) return;
 
+    // 后台暂缓：总结要读整条原生时间线（同步版 loadNativeTimeline 全量单帧跑完），
+    // 页面在后台时跑它会与后台保活/解码大图叠加触发 iOS Jetsam 强杀。
+    // 留到回前台再触发，不会漏掉这次总结（事件计数器仍在）。
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+
     const counter = getEventCounter(characterId);
     if (counter < config.summarizationEventInterval) return;
 

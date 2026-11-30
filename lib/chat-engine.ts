@@ -185,6 +185,9 @@ async function rasterizeImageBlobToJpegDataUrl(blob: Blob): Promise<string | nul
         context.drawImage(image, 0, 0, width, height);
 
         const compressed = await canvasToBlob(canvas, "image/jpeg", LLM_IMAGE_JPEG_QUALITY);
+        // 释放 WebKit Canvas 的 GPU 内存：多图轮次叠加时不清零会把显存顶到 Jetsam 红线
+        canvas.width = 0;
+        canvas.height = 0;
         return compressed ? blobToDataUrl(compressed) : null;
     } catch {
         return null;
@@ -212,13 +215,57 @@ function isLikelyGifImageRef(imageRef: string): boolean {
 
 async function fetchRemoteImageBlob(url: string): Promise<Blob | null> {
     if (typeof fetch === "undefined") return null;
+    // 8 秒超时：远程图挂起时不能让整轮识图流程无限等待
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
     try {
-        const response = await fetch(url);
+        const response = await fetch(url, { signal: controller.signal });
         if (!response.ok) return null;
-        return response.blob();
+        return await response.blob();
     } catch {
         return null;
+    } finally {
+        clearTimeout(timer);
     }
+}
+
+// ── 识图结果缓存（有界 LRU）────────────────────────────
+// 原实现每轮生成都对提示词历史里每条含图消息重做一次完整解码压缩
+// （atob + new Image + Canvas），多图叠加直接触发 iOS Jetsam 闪退。
+// key 用「长度:头128字符:尾96字符」指纹而不是超长 data URL 整串，命中即可跳过解码。
+const _visionCache = new Map<string, string>();
+const _visionCacheMax = 12;
+/** 小于该体积的 data:image/jpeg 直接复用，跳过重复解码 */
+const SMALL_JPEG_REUSE_LIMIT = 180 * 1024;
+
+function visionCacheKey(imageRef: string): string {
+    return `${imageRef.length}:${imageRef.slice(0, 128)}:${imageRef.slice(-96)}`;
+}
+
+function visionCacheGet(key: string): string | null {
+    const hit = _visionCache.get(key);
+    if (hit === undefined) return null;
+    // 命中后重新插入，维持 LRU 顺序
+    _visionCache.delete(key);
+    _visionCache.set(key, hit);
+    return hit;
+}
+
+function visionCacheSet(key: string, value: string): void {
+    _visionCache.delete(key);
+    _visionCache.set(key, value);
+    while (_visionCache.size > _visionCacheMax) {
+        const oldest = _visionCache.keys().next();
+        if (oldest.done) break;
+        _visionCache.delete(oldest.value);
+    }
+}
+
+function smallJpegReusable(imageRef: string): boolean {
+    if (!imageRef.startsWith("data:image/jpeg")) return false;
+    const comma = imageRef.indexOf(",");
+    if (comma < 0) return false;
+    return imageRef.length - comma - 1 <= SMALL_JPEG_REUSE_LIMIT;
 }
 
 export async function resolveCompressedImageDataUrl(imageRef: string): Promise<string | null> {
@@ -227,8 +274,16 @@ export async function resolveCompressedImageDataUrl(imageRef: string): Promise<s
         return result ? readCompressedImageDataUrl(result.blob) : null;
     }
     if (imageRef.startsWith("data:image/")) {
+        // 小体积 JPEG 直接复用：它本身已经够小，再压一次只会白做解码
+        if (smallJpegReusable(imageRef)) return imageRef;
+        const key = visionCacheKey(imageRef);
+        const cached = visionCacheGet(key);
+        if (cached !== null) return cached;
         const blob = dataUrlToBlob(imageRef);
-        return blob ? readCompressedImageDataUrl(blob) : imageRef;
+        if (!blob) return imageRef;
+        const compressed = await readCompressedImageDataUrl(blob);
+        visionCacheSet(key, compressed);
+        return compressed;
     }
     return imageRef;
 }
@@ -1968,6 +2023,9 @@ export async function buildChatPromptMessages(
         userName: userIdentity?.name,
         promptTimestampOptions,
     });
+    // 切片让出主线程：时间线装载与短期上下文准备在 10000 条消息的老房间里是重活，
+    // 中间让一帧，按钮点击与渲染才有机会排进事件循环（点「停止」点不动的直接原因）。
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
     const promptHistory = applyVisionImagePromptLimit(
         truncatedHistory.map(msg => ({ ...msg })),
         resolveVisionImagePromptLimit(session),
@@ -3052,10 +3110,13 @@ async function generateChatCompletionCore(
     }
 
     // Memory: increment event counter + check if summarization needed (non-blocking)
+    // 延迟 6 秒再触发：总结要读整条原生时间线，刚生成完的那一刻正是气泡渲染与
+    // 流式收尾的窗口，同步开跑会把主线程再压满一次。
     (async () => {
         try {
             incrementEventCounter(character.id); // user message
             incrementEventCounter(character.id); // AI reply
+            await new Promise<void>(resolve => setTimeout(resolve, 6_000));
             await maybeRunSummarization(character.id, character.name);
         } catch (err) {
             console.warn("[ChatEngine] Memory counter/summarization failed:", err);

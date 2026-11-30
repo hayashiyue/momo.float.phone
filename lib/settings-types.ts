@@ -165,7 +165,12 @@ export type ApiConfig = {
     enableImageRecognition: boolean;
     enableImageGeneration: boolean;
     preventEmptyGenerateRambling?: boolean;
+    /** 所属文件夹（API 分组收纳）；undefined = 未分组 */
+    groupId?: string;
 };
+
+/** API 文件夹（分组收纳用） */
+export type ApiGroup = { id: string; name: string; collapsed?: boolean };
 
 // --- VoiceApiConfig (migrated from voice-settings.tsx) ---
 export type VoiceApiConfig = {

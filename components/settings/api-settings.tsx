@@ -5,10 +5,26 @@ import { Plus, RefreshCw, Rss, AlertCircle, FileEdit, Trash2, X, Check } from "l
 import { SettingsContext } from "../phone-settings-app";
 import type { ApiConfig } from "@/lib/settings-types";
 import { loadApiConfigs, removeApiConfigReferences, saveApiConfigs } from "@/lib/settings-storage";
+import {
+    buildGroupedApiView,
+    createApiGroup,
+    deleteApiGroupAndRelease,
+    loadApiGroups,
+    loadApiSortMode,
+    moveApiConfigToGroup,
+    renameApiGroup,
+    saveApiGroups,
+    saveApiSortMode,
+    toggleApiGroupCollapsed,
+    type ApiGroup,
+    type ApiSortMode,
+} from "@/lib/api-groups";
+import { useApiDrag } from "@/lib/use-api-drag";
 import { generateEmbedding, isEmbeddingModelName } from "@/lib/memory-embedding";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { Toggle, Input } from "@/components/ui/form";
 import { Alert } from "@/components/ui/feedback";
+import { Folder, FolderPlus, Pencil, ChevronRight, ArrowUpDown } from "lucide-react";
 import { determineBaseUrl, simpleLLMCall } from "@/lib/api-helpers";
 
 const DEFAULT_CONFIGS: ApiConfig[] = [
@@ -34,10 +50,15 @@ function getNativeToolProtocolLabel(config: ApiConfig): string {
 export function ApiSettings() {
     const { setSubpageRightAction } = useContext(SettingsContext);
     const [configs, setConfigs] = useState<ApiConfig[]>([]);
+    const [groups, setGroups] = useState<ApiGroup[]>([]);
+    const [sortMode, setSortMode] = useState<ApiSortMode>("name");
     const [editingId, setEditingId] = useState<string | null>(null);
     const [isNewConfig, setIsNewConfig] = useState(false);
     const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
     const [isLoaded, setIsLoaded] = useState(false);
+    // 文件夹弹窗：null=关闭；mode 决定新建 / 重命名
+    const [groupDialog, setGroupDialog] = useState<{ mode: "create" } | { mode: "rename"; groupId: string; name: string } | null>(null);
+    const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<string | null>(null);
 
     // Testing and Fetching states
     const [isFetching, setIsFetching] = useState<Record<string, boolean>>({});
@@ -54,13 +75,41 @@ export function ApiSettings() {
             setConfigs(DEFAULT_CONFIGS);
             saveApiConfigs(DEFAULT_CONFIGS);
         }
+        setGroups(loadApiGroups());
+        setSortMode(loadApiSortMode());
         setIsLoaded(true);
+        const onGroupsUpdated = () => setGroups(loadApiGroups());
+        const onSortModeChanged = () => setSortMode(loadApiSortMode());
+        window.addEventListener("api-groups-updated", onGroupsUpdated);
+        window.addEventListener("api-sort-mode-changed", onSortModeChanged);
+        return () => {
+            window.removeEventListener("api-groups-updated", onGroupsUpdated);
+            window.removeEventListener("api-sort-mode-changed", onSortModeChanged);
+        };
     }, []);
 
     const persist = useCallback((newConfigs: ApiConfig[]) => {
         setConfigs(newConfigs);
         saveApiConfigs(newConfigs);
     }, []);
+
+    // 长按拖拽归组：松手落在哪个文件夹区域，就把该 API 归到哪个文件夹
+    const { drag, onPointerDown, onPointerMove, onPointerUp } = useApiDrag({
+        onDrop: (configId, groupId) => {
+            const stored = loadApiConfigs();
+            const next = stored.map(config => config.id === configId ? { ...config, groupId } : config);
+            saveApiConfigs(next);
+            setConfigs(next);
+        },
+    });
+
+    const handleCreateGroup = () => setGroupDialog({ mode: "create" });
+    const handleRenameGroup = (groupId: string, name: string) => setGroupDialog({ mode: "rename", groupId, name });
+    const handleToggleSortMode = () => {
+        const next: ApiSortMode = sortMode === "name" ? "time" : "name";
+        saveApiSortMode(next);
+        setSortMode(next);
+    };
 
     const addConfig = useCallback(() => {
         const newConfig: ApiConfig = {
@@ -81,16 +130,28 @@ export function ApiSettings() {
 
     useEffect(() => {
         setSubpageRightAction("api",
-            <button
-                onClick={addConfig}
-                className="inline-flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-[20px] bg-black px-4 text-xs font-bold text-white shadow-sm transition-all hover:bg-gray-800 hover:shadow-md active:scale-95 focus:outline-none"
-            >
-                <Plus size={15} strokeWidth={1.8} />
-                <span>新增API方案</span>
-            </button>
+            <div className="flex items-center gap-2">
+                <button
+                    onClick={handleToggleSortMode}
+                    title={sortMode === "name"
+                        ? "当前：按名称排序（ASCII 开头排在前，各自组内自然序）。点击切换为按时间（保持存储顺序）"
+                        : "当前：按时间排序（保持存储顺序，configs[0] 仍为默认取值）。点击切换为按名称"}
+                    className="api-sort-btn inline-flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-[20px] bg-black/5 px-3 text-xs font-bold text-black shadow-sm transition-all hover:bg-black/10 active:scale-95 focus:outline-none"
+                >
+                    <ArrowUpDown size={15} strokeWidth={1.8} />
+                    <span>{sortMode === "name" ? "按名称" : "按时间"}</span>
+                </button>
+                <button
+                    onClick={addConfig}
+                    className="inline-flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-[20px] bg-black px-4 text-xs font-bold text-white shadow-sm transition-all hover:bg-gray-800 hover:shadow-md active:scale-95 focus:outline-none"
+                >
+                    <Plus size={15} strokeWidth={1.8} />
+                    <span>新增API方案</span>
+                </button>
+            </div>
         );
         return () => setSubpageRightAction("api", null);
-    }, [addConfig, setSubpageRightAction]);
+    }, [addConfig, setSubpageRightAction, sortMode]);
 
     const updateConfig = (id: string, updates: Partial<ApiConfig>) => {
         persist(configs.map(c => c.id === id ? { ...c, ...updates } : c));
@@ -151,7 +212,10 @@ export function ApiSettings() {
             } else {
                 throw new Error("返回数据格式不符合预期");
             }
-            setFetchedModels(prev => ({ ...prev, [config.id]: modelNames }));
+            // 模型 ID 全为 ASCII：去重后按自然序排列即可，不引入 zh-CN
+            const orderedModels = Array.from(new Set(modelNames))
+                .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+            setFetchedModels(prev => ({ ...prev, [config.id]: orderedModels }));
             setTestResult(prev => ({ ...prev, [config.id]: { success: true, message: `成功获取 ${modelNames.length} 个模型` } }));
         } catch (error: unknown) {
             const msg = error instanceof Error ? error.message : String(error);
@@ -209,6 +273,56 @@ export function ApiSettings() {
         }
     };
 
+    const renderConfigCard = (config: ApiConfig) => (
+        <div
+            key={config.id}
+            className="ui-config-card min-w-0 cursor-pointer"
+            style={{ aspectRatio: "3 / 2", padding: "12px", justifyContent: "space-between" }}
+            role="button"
+            tabIndex={0}
+            aria-label={`编辑 ${config.name || config.provider}`}
+            onClick={() => setEditingId(config.id)}
+            onKeyDown={(event) => {
+                if (event.target !== event.currentTarget) return;
+                if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    setEditingId(config.id);
+                }
+            }}
+            onPointerDown={onPointerDown(config.id, config.name || config.provider || "API")}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+        >
+            <div className="min-w-0 flex flex-col gap-1">
+                <span className="truncate text-[calc(14.4px*var(--app-text-scale,1))] font-bold leading-tight text-[var(--c-text-title)]">{config.name || config.provider}</span>
+                <span className="menu-desc truncate">{config.defaultModel || config.provider || "未设置模型"}</span>
+            </div>
+            <div className="flex gap-2 shrink-0 items-center justify-end">
+                <button
+                    type="button"
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        setEditingId(config.id);
+                    }}
+                    className="ui-link-btn"
+                >
+                    <FileEdit size={18} />
+                </button>
+                <button
+                    type="button"
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        setConfirmDeleteId(config.id);
+                    }}
+                    className="ui-link-btn"
+                    data-variant="danger"
+                >
+                    <Trash2 size={18} />
+                </button>
+            </div>
+        </div>
+    );
+
     if (!isLoaded) return null;
 
     return (
@@ -217,7 +331,7 @@ export function ApiSettings() {
                 <h2 className="m-0 mx-2 ts-28 font-bold italic leading-none text-black">API Settings</h2>
             </div>
 
-            {configs.length === 0 ? (
+            {configs.length === 0 && groups.length === 0 ? (
                 <div className="ui-empty">
                     <div className="ui-icon-circle">
                         <AlertCircle size={24} />
@@ -231,53 +345,91 @@ export function ApiSettings() {
                     </button>
                 </div>
             ) : (
-                <div className="grid grid-cols-2 gap-3">
-                    {configs.map(config => (
-                        <div
-                            key={config.id}
-                            className="ui-config-card min-w-0 cursor-pointer"
-                            style={{ aspectRatio: "3 / 2", padding: "12px", justifyContent: "space-between" }}
-                            role="button"
-                            tabIndex={0}
-                            aria-label={`编辑 ${config.name || config.provider}`}
-                            onClick={() => setEditingId(config.id)}
-                            onKeyDown={(event) => {
-                                if (event.target !== event.currentTarget) return;
-                                if (event.key === "Enter" || event.key === " ") {
-                                    event.preventDefault();
-                                    setEditingId(config.id);
-                                }
-                            }}
+                <div className="flex flex-col gap-3">
+                    <div className="flex justify-end">
+                        <button
+                            onClick={handleCreateGroup}
+                            className="api-sort-btn inline-flex h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-[18px] bg-black/5 px-3 text-xs font-bold text-black transition-all hover:bg-black/10 active:scale-95"
                         >
-                            <div className="min-w-0 flex flex-col gap-1">
-                                <span className="truncate text-[calc(14.4px*var(--app-text-scale,1))] font-bold leading-tight text-[var(--c-text-title)]">{config.name || config.provider}</span>
-                                <span className="menu-desc truncate">{config.defaultModel || config.provider || "未设置模型"}</span>
+                            <FolderPlus size={14} strokeWidth={1.8} />
+                            <span>新建文件夹</span>
+                        </button>
+                    </div>
+
+                    {(() => {
+                        const view = buildGroupedApiView(configs, groups);
+                        return (
+                            <div className="api-group-list">
+                                {view.groups.map(({ group, configs: groupConfigs }) => (
+                                    <section key={group.id} className="api-group" data-api-drop-group={group.id}>
+                                        <div
+                                            className="api-group-head"
+                                            onClick={() => {
+                                                toggleApiGroupCollapsed(group.id);
+                                                setGroups(loadApiGroups());
+                                            }}
+                                        >
+                                            <Folder size={15} strokeWidth={1.8} />
+                                            <span className="api-group-head-title">{group.name}</span>
+                                            <span className="api-group-head-count">{groupConfigs.length}</span>
+                                            <div className="api-group-head-actions">
+                                                <button
+                                                    type="button"
+                                                    className="ui-link-btn"
+                                                    aria-label="重命名文件夹"
+                                                    onClick={(event) => {
+                                                        event.stopPropagation();
+                                                        handleRenameGroup(group.id, group.name);
+                                                    }}
+                                                >
+                                                    <Pencil size={15} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="ui-link-btn"
+                                                    data-variant="danger"
+                                                    aria-label="删除文件夹"
+                                                    onClick={(event) => {
+                                                        event.stopPropagation();
+                                                        setConfirmDeleteGroupId(group.id);
+                                                    }}
+                                                >
+                                                    <Trash2 size={15} />
+                                                </button>
+                                                <ChevronRight
+                                                    size={15}
+                                                    style={{
+                                                        transform: group.collapsed ? "rotate(0deg)" : "rotate(90deg)",
+                                                        transition: "transform 0.2s ease",
+                                                    }}
+                                                />
+                                            </div>
+                                        </div>
+                                        {!group.collapsed && (
+                                            groupConfigs.length > 0 ? (
+                                                <div className="api-group-body">
+                                                    {groupConfigs.map(renderConfigCard)}
+                                                </div>
+                                            ) : (
+                                                <div className="api-group-empty">长按左侧 API 卡片拖到这里</div>
+                                            )
+                                        )}
+                                    </section>
+                                ))}
+
+                                <section className="api-ungrouped-zone" data-api-drop-group="">
+                                    <div className="api-ungrouped-title">未分组</div>
+                                    {view.ungrouped.length > 0 ? (
+                                        <div className="grid grid-cols-2 gap-3">
+                                            {view.ungrouped.map(renderConfigCard)}
+                                        </div>
+                                    ) : (
+                                        <div className="api-group-empty">没有未分组的 API</div>
+                                    )}
+                                </section>
                             </div>
-                            <div className="flex gap-2 shrink-0 items-center justify-end">
-                                <button
-                                    type="button"
-                                    onClick={(event) => {
-                                        event.stopPropagation();
-                                        setEditingId(config.id);
-                                    }}
-                                    className="ui-link-btn"
-                                >
-                                    <FileEdit size={18} />
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={(event) => {
-                                        event.stopPropagation();
-                                        setConfirmDeleteId(config.id);
-                                    }}
-                                    className="ui-link-btn"
-                                    data-variant="danger"
-                                >
-                                    <Trash2 size={18} />
-                                </button>
-                            </div>
-                        </div>
-                    ))}
+                        );
+                    })()}
                 </div>
             )}
 
@@ -413,6 +565,26 @@ export function ApiSettings() {
                                             </Alert>
                                         )}
 
+                                        <div className="flex flex-col gap-1">
+                                            <label className="menu-desc ml-1">所属文件夹</label>
+                                            <select
+                                                value={config.groupId || ""}
+                                                onChange={(e) => {
+                                                    const nextGroupId = e.target.value || undefined;
+                                                    const stored = loadApiConfigs();
+                                                    const next = stored.map(item => item.id === config.id ? { ...item, groupId: nextGroupId } : item);
+                                                    saveApiConfigs(next);
+                                                    setConfigs(next);
+                                                }}
+                                                className="ui-select"
+                                            >
+                                                <option value="">未分组</option>
+                                                {groups.map(group => (
+                                                    <option key={group.id} value={group.id}>{group.name}</option>
+                                                ))}
+                                            </select>
+                                        </div>
+
                                         <div
                                             className="ui-toggle-row mt-2 overflow-visible"
                                             style={{ display: "block", position: "relative", height: "auto", flexShrink: 0, padding: "14px 76px 14px 16px" }}
@@ -467,6 +639,73 @@ export function ApiSettings() {
                     }}
                     onCancel={() => setConfirmDeleteId(null)}
                 />
+            )}
+
+            {groupDialog && (
+                <div className="modal-overlay modal-overlay-bottom">
+                    <div className="modal-sheet" data-ui="modal-sheet">
+                        <div className="modal-header" data-ui="modal-header">
+                            <button onClick={() => setGroupDialog(null)} className="modal-header-btn modal-header-btn-muted"><X size={18} /></button>
+                            <span className="modal-header-title">{groupDialog.mode === "create" ? "新建文件夹" : "重命名文件夹"}</span>
+                            <button
+                                onClick={() => {
+                                    const input = document.getElementById("api-group-name-input") as HTMLInputElement | null;
+                                    const name = input?.value?.trim();
+                                    if (!name) return;
+                                    if (groupDialog.mode === "create") {
+                                        createApiGroup(name);
+                                    } else {
+                                        renameApiGroup(groupDialog.groupId, name);
+                                    }
+                                    setGroups(loadApiGroups());
+                                    setGroupDialog(null);
+                                }}
+                                className="modal-header-btn modal-header-btn-action"
+                            >
+                                <Check size={18} />
+                            </button>
+                        </div>
+                        <div className="modal-body hide-scrollbar flex flex-col gap-4 pb-10" data-ui="modal-body">
+                            <div className="flex flex-col gap-1">
+                                <label className="menu-desc ml-1">文件夹名称</label>
+                                <Input
+                                    id="api-group-name-input"
+                                    type="text"
+                                    defaultValue={groupDialog.mode === "rename" ? groupDialog.name : ""}
+                                    placeholder="例如：主力 / 备用 / 向量"
+                                />
+                            </div>
+                            <p className="menu-desc leading-[1.5]">
+                                文件夹只影响展示分组，不会改变 API 的存储顺序与默认取值（configs[0]）。
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {confirmDeleteGroupId && (
+                <ConfirmDialog
+                    title="删除文件夹？"
+                    message="文件夹内的 API 会回到「未分组」，不会被删除。是否继续？"
+                    icon={AlertCircle}
+                    variant="danger"
+                    confirmLabel="确认删除"
+                    cancelLabel="取消"
+                    onConfirm={() => {
+                        const stored = loadApiConfigs();
+                        deleteApiGroupAndRelease(confirmDeleteGroupId, stored);
+                        setGroups(loadApiGroups());
+                        setConfigs(loadApiConfigs());
+                        setConfirmDeleteGroupId(null);
+                    }}
+                    onCancel={() => setConfirmDeleteGroupId(null)}
+                />
+            )}
+
+            {drag && (
+                <div className="api-drag-ghost" style={{ left: drag.x, top: drag.y }}>
+                    <div className="api-drag-ghost-card">{drag.label}</div>
+                </div>
             )}
         </div>
     );

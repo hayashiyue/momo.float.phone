@@ -780,9 +780,19 @@ function getStableMessageOrder(msg: ChatMessage): number | null {
     return typeof msg.order === "number" && Number.isFinite(msg.order) ? msg.order : null;
 }
 
+// 时间戳解析缓存：compareChatMessages 每次比较要解析两次、displayMessages 每次
+// // messages 变化都全量 sort（n 条约 2n·log₂n 次解析），生成期间每落一条气泡重跑一遍。
+// 用 WeakMap<object, {raw, time}> 缓存，命中时校验 cached.raw === msg.createdAt
+// （消息对象被替换、时间变了会自然未命中），对象被 GC 时缓存条目一并释放。
+const _messageTimeCache = new WeakMap<object, { raw: string; time: number }>();
+
 function getMessageTimeValue(msg: Pick<ChatMessage, "createdAt">): number {
+    const cached = _messageTimeCache.get(msg);
+    if (cached && cached.raw === msg.createdAt) return cached.time;
     const value = new Date(msg.createdAt).getTime();
-    return Number.isFinite(value) ? value : 0;
+    const time = Number.isFinite(value) ? value : 0;
+    _messageTimeCache.set(msg, { raw: msg.createdAt, time });
+    return time;
 }
 
 export function compareChatMessages(a: ChatMessage, b: ChatMessage): number {
@@ -803,6 +813,10 @@ export function compareChatMessages(a: ChatMessage, b: ChatMessage): number {
 let indexedMessages: ChatMessage[] | undefined;
 let indexedMessageCount = -1;
 const messagePositionsBySession = new Map<string, number[]>();
+// 会话排序结果缓存：位置索引重建后原实现每次调用仍要 .map().sort(compareChatMessages)
+// 全排一遍（一万条消息约 27 万次 new Date）。这里按 sessionId 缓存排好的结果，
+// 失效条件完全复用上方已有的「引用或长度变化」判断，无需在任何写函数里挂钩子。
+const _sortedSessionCache = new Map<string, ChatMessage[]>();
 
 function getSortedSessionMessages(sessionId: string): ChatMessage[] {
     const messages = _loadAllMessages();
@@ -816,8 +830,13 @@ function getSortedSessionMessages(sessionId: string): ChatMessage[] {
         });
         indexedMessages = messages;
         indexedMessageCount = messages.length;
+        _sortedSessionCache.clear();
     }
-    return (messagePositionsBySession.get(sessionId) || []).map(index => messages[index]).sort(compareChatMessages);
+    const cached = _sortedSessionCache.get(sessionId);
+    if (cached) return cached.slice();
+    const sorted = (messagePositionsBySession.get(sessionId) || []).map(index => messages[index]).sort(compareChatMessages);
+    _sortedSessionCache.set(sessionId, sorted);
+    return sorted.slice();
 }
 
 function getNextMessageOrder(sessionId: string): number {
@@ -894,14 +913,13 @@ export function reindexSessionMessageOrdersByTime(sessionId: string): void {
 }
 
 export function getLastVisibleSessionMessage(sessionId: string): ChatMessage | null {
-    // 热路径只需要“最后一条”，不应先 filter + sort 分配整份会话消息。
-    // 单次线性扫描也能兼容旧数据缺失 order、同时间戳等排序规则。
-    let last: ChatMessage | null = null;
-    for (const msg of _messagesCache) {
-        if (msg.sessionId !== sessionId || !isSessionPreviewCandidate(msg)) continue;
-        if (!last || compareChatMessages(last, msg) < 0) last = msg;
+    // 热路径只需要“最后一条”：直接从已排好序（且带缓存）的会话尾部倒序找第一条
+    // 预览候选，不必再全表扫描 _messagesCache。
+    const sorted = getSortedSessionMessages(sessionId);
+    for (let index = sorted.length - 1; index >= 0; index -= 1) {
+        if (isSessionPreviewCandidate(sorted[index])) return sorted[index];
     }
-    return last;
+    return null;
 }
 
 // ── Storage Keys (settings & follow-up stay in localStorage) ──
@@ -1155,6 +1173,16 @@ function normalizeLegacyTextToolHistory(messages: ChatMessage[]): {
     items: ChatMessage[];
     changedMessages: ChatMessage[];
 } {
+    // O(N) 快速短路：整表里一条旧版 tool_result / tool_notice 痕迹都没有时，
+    // 直接原样返回。原实现一上来就建 Map + 全表 sort，随后外层遍历全库、内层对每条
+    // 消息再做两次全表扫描，是标准 O(N²)——5000 条消息即数千万次迭代且完全同步执行，
+    // 冷启动后第一次碰聊天数据就把主线程锁死。
+    const hasLegacyTrace = messages.some(message =>
+        (message.role === "user" && message.mediaType === "tool_result" && !message.nativeToolResult)
+        || (message.role === "assistant" && message.mediaType === "tool_result" && !message.nativeToolResult)
+        || (message.role === "assistant" && message.mediaType === "tool_notice" && message.rawResponseText));
+    if (!hasLegacyTrace) return { items: messages, changedMessages: [] };
+
     const byId = new Map(messages.map(message => [message.id, message]));
     const changed = new Map<string, ChatMessage>();
     const added: ChatMessage[] = [];

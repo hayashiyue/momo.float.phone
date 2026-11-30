@@ -15,6 +15,10 @@ export function fetchLlmPayload(
     options: FetchLlmPayloadOptions = {},
 ): Promise<Response> {
     const bodyText = JSON.stringify(payload.body);
+    // 序列化完成后立即解绑请求体：几 MB 的 messages 数组否则会在 fetch 等待与整个
+    // 流式期间一直被 payload 引用，无法被 GC 回收。messagesForLog 是独立字段，
+    // 各调用点的日志/调试快照都在 fetchLlmPayload 之前取走，故不受影响。
+    payload.body = {};
     if (payload.serverProxy) {
         return fetch("/api/llm-proxy", {
             method: "POST",

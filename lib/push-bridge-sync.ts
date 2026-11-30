@@ -376,6 +376,9 @@ async function liftPersonalBridgeDailyCap(cloudConfig: { url: string; key: strin
 
 async function runSync(): Promise<void> {
     if (syncing || typeof window === "undefined") return;
+    // 入口守卫：3 秒防抖定时器可能在切入后台后才到点，此时组装多个角色的 Prompt
+    // 快照会与前台收尾工作撞车。后台一律不跑，回前台再由事件驱动。
+    if (document.hidden) return;
     syncing = true;
     try {
         const settings = loadBridgeSettings();
@@ -510,11 +513,10 @@ export function installBridgeServerSync(): void {
     if (typeof window === "undefined") return;
     window.addEventListener("reality-bridge-rules-updated", () => scheduleSync(3_000));
     // 唯一聊天窗口一有新增/删除/外部合并就刷新基础快照，云端始终接着本地最新上下文。
-    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, () => scheduleSync(3_000));
-    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, () => scheduleSync(3_000));
-    window.addEventListener("chat-messages-updated", () => scheduleSync(3_000));
-    document.addEventListener("visibilitychange", () => {
-        if (document.hidden) void runSync();
-    });
+    // 防抖放宽到 25 秒：runSync 的内容指纹比对排在全部快照组装之后，指纹命中只省网络、
+    // 不省组装，聊天热络时每句话都重跑一遍全量快照正是周期卡顿的来源。
+    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, () => scheduleSync(25_000));
+    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, () => scheduleSync(25_000));
+    window.addEventListener("chat-messages-updated", () => scheduleSync(25_000));
     scheduleSync(15_000);
 }

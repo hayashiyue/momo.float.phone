@@ -1,0 +1,119 @@
+/* styles/api-groups.css
+   API 设置页：文件夹分组容器 + 卡片 + 长按拖拽幽灵浮层。
+   只用 transform / opacity 做动画，避免 backdrop-filter 与常驻 will-change。 */
+
+.api-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.api-group {
+  border-radius: 16px;
+  background: var(--c-panel, #ffffff);
+  border: 0.5px solid var(--c-panel-border, rgba(0, 0, 0, 0.08));
+  overflow: hidden;
+}
+
+.api-group[data-drop-active="true"] {
+  border-color: var(--c-accent, #7359e6);
+  box-shadow: 0 0 0 2px var(--c-accent-soft, rgba(115, 89, 230, 0.18));
+}
+
+.api-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  background: var(--c-panel-raised, #f5f5f3);
+}
+
+.api-group-head-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--c-text-title, #1a1a1a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.api-group-head-count {
+  font-size: 12px;
+  color: var(--c-text-tertiary, #888);
+  flex-shrink: 0;
+}
+
+.api-group-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.api-group-body {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 12px;
+}
+
+.api-group-empty {
+  padding: 14px 12px;
+  font-size: 12px;
+  color: var(--c-text-tertiary, #888);
+  text-align: center;
+}
+
+/* 未分组区域：整块都是放置目标 */
+.api-ungrouped-zone {
+  border-radius: 16px;
+  border: 1px dashed var(--c-panel-border, rgba(0, 0, 0, 0.14));
+  padding: 12px;
+}
+
+.api-ungrouped-zone[data-drop-active="true"] {
+  border-color: var(--c-accent, #7359e6);
+}
+
+.api-ungrouped-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-text-tertiary, #888);
+  margin-bottom: 10px;
+}
+
+/* 长按拖拽时的幽灵浮层：跟手移动，纯 transform */
+.api-drag-ghost {
+  position: fixed;
+  z-index: 10000;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(1.04);
+  opacity: 0.92;
+  filter: drop-shadow(0 8px 20px rgba(0, 0, 0, 0.22));
+}
+
+.api-drag-ghost-card {
+  min-width: 150px;
+  max-width: 220px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--c-panel, #ffffff);
+  border: 0.5px solid var(--c-panel-border, rgba(0, 0, 0, 0.1));
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-text-title, #1a1a1a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 排序按钮：不折行 */
+.api-sort-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}

@@ -35,6 +35,10 @@ export function loadTimedWakeSchedules(): TimedWakeSchedule[] {
 function saveTimedWakeSchedules(schedules: TimedWakeSchedule[]): void {
     if (typeof window === "undefined") return;
     kvSet(TIMED_WAKE_SCHEDULES_KEY, JSON.stringify(schedules));
+    // 保存后广播：push-bailout-client 监听它在前台防抖刷新预约单，
+    // 保证聊天中 AI 或用户创建的定时唤醒在前台即刻同步到云端，
+    // 而不必依赖开机 20 秒定时器或切后台瞬间的全量刷新。
+    window.dispatchEvent(new CustomEvent("timed-wake-schedules-updated"));
 }
 
 export function saveTimedWakeSchedule(schedule: TimedWakeSchedule): void {

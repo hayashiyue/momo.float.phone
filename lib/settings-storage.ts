@@ -7,6 +7,7 @@ import type {
     RegexConfig,
     RegexRule,
     ApiConfig,
+    ApiGroup,
     VoiceApiConfig,
     ImageGenerationSettings,
     OpenAiImagePreset,
@@ -88,6 +89,9 @@ const BINDINGS_KEY = "ai_phone_bindings_v1";
 const FOLLOW_UP_CONFIG_KEY = "ai_phone_follow_up_config_v1";
 const CHAT_SEND_CONFIG_KEY = "ai_phone_chat_send_config_v1";
 const USER_IDENTITIES_KEY = "ai_phone_user_identities_v1";
+// API 文件夹（分组收纳）与排序模式：与 lib/api-groups.ts 共用同一键名
+const API_GROUPS_KEY = "ai_phone_api_groups_v1";
+const API_SORT_MODE_KEY = "ai_phone_api_sort_mode_v1";
 
 // Legacy key for migration
 const LEGACY_OVERRIDES_KEY = "ai_phone_char_settings_v1";
@@ -98,6 +102,28 @@ registerKvMigration(BINDINGS_KEY);
 registerKvMigration(FOLLOW_UP_CONFIG_KEY);
 registerKvMigration(CHAT_SEND_CONFIG_KEY);
 registerKvMigration(USER_IDENTITIES_KEY);
+registerKvMigration(API_GROUPS_KEY);
+registerKvMigration(API_SORT_MODE_KEY);
+
+// --- API Groups (folder grouping) ────────────────────────
+
+export function loadApiGroups(): ApiGroup[] {
+    if (typeof window === "undefined") return [];
+    try {
+        const raw = kvGet(API_GROUPS_KEY);
+        if (!raw) return [];
+        const parsed: unknown = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed as ApiGroup[] : [];
+    } catch {
+        return [];
+    }
+}
+
+export function saveApiGroups(groups: ApiGroup[]): void {
+    if (typeof window === "undefined") return;
+    kvSet(API_GROUPS_KEY, JSON.stringify(groups));
+    window.dispatchEvent(new CustomEvent("api-groups-updated"));
+}
 registerKvMigration(LEGACY_OVERRIDES_KEY);
 
 // --- Helpers ---
@@ -539,10 +565,19 @@ function normalizeRegexGroupScopes(group: RegexConfig): RegexConfig {
         : { ...group, rules };
 }
 
+let _regexesMemoSource: RegexConfig[] | null = null;
+let _regexesMemoResult: RegexConfig[] = [];
+
 export function loadRegexes(): RegexConfig[] {
     if (typeof window === "undefined") return [];
     try {
-        return readRegexesCache().map(normalizeRegexGroupScopes);
+        const source = readRegexesCache();
+        // 引用缓存：缓存源没变就直接返回上次结果，省掉每次 .map(normalizeRegexGroupScopes)
+        if (source === _regexesMemoSource) return _regexesMemoResult;
+        const result = source.map(normalizeRegexGroupScopes);
+        _regexesMemoSource = source;
+        _regexesMemoResult = result;
+        return result;
     } catch {
         return [];
     }
@@ -653,13 +688,21 @@ function normalizeApiConfig(config: LegacyApiConfig): ApiConfig {
     };
 }
 
+let _apiConfigsMemoRaw: string | null = null;
+let _apiConfigsMemoResult: ApiConfig[] = [];
+
 export function loadApiConfigs(): ApiConfig[] {
     if (typeof window === "undefined") return [];
     try {
         const raw = kvGet(API_CONFIGS_KEY);
         if (!raw) return [];
+        // raw 引用缓存：同一份原始字符串不重复 parse + map，避免每次生成都全量重建
+        if (raw === _apiConfigsMemoRaw) return _apiConfigsMemoResult;
         const parsed = JSON.parse(raw) as LegacyApiConfig[];
-        return Array.isArray(parsed) ? parsed.map(normalizeApiConfig) : [];
+        const result = Array.isArray(parsed) ? parsed.map(normalizeApiConfig) : [];
+        _apiConfigsMemoRaw = raw;
+        _apiConfigsMemoResult = result;
+        return result;
     } catch {
         return [];
     }
