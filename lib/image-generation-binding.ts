@@ -1,4 +1,5 @@
 import type { ImageGenerationSettings, OpenAiImagePreset, NovelAiPreset } from "./settings-types";
+import { compareLabelNatural, loadApiSortMode } from "./api-groups";
 
 const OPENAI_PREFIX = "openai:";
 const NOVELAI_PREFIX = "novelai:";
@@ -18,18 +19,25 @@ function novelAiPresets(settings: ImageGenerationSettings): NovelAiPreset[] {
 }
 
 export function getImageGenerationBindingOptions(settings: ImageGenerationSettings): ImageGenerationBindingOption[] {
-  return [
+  const options: ImageGenerationBindingOption[] = [
     ...openAiPresets(settings).map((preset) => ({
       id: `${OPENAI_PREFIX}${preset.id}`,
-      name: `OpenAI · ${preset.name || "未命名方案"}`,
+      // 不挂 "OpenAI · " 前缀：与文本 API / 语音 / 世界书等所有列表统一，
+      // 只显示用户自己起的方案名；没起名时才用服务商名兜底。
+      name: preset.name || "OpenAI 未命名方案",
       provider: "openai" as const,
     })),
     ...novelAiPresets(settings).map((preset) => ({
       id: `${NOVELAI_PREFIX}${preset.id}`,
-      name: `NovelAI · ${preset.name || "未命名方案"}`,
+      name: preset.name || "NovelAI 未命名方案",
       provider: "novelai" as const,
     })),
   ];
+  // 排序是纯展示：不排序时 OpenAI 方案永远整块排在 NovelAI 前面，与「按名称」的
+  // 用户预期不符。这里与文本 API 下拉共用同一套比较函数（中文 → 符号 → 英文、
+  // 数字按真实数值升序），两处口径必须一致。数组顺序本身不动，只排返回值。
+  if (loadApiSortMode() === "time") return options;
+  return [...options].sort((a, b) => compareLabelNatural(a.name, b.name));
 }
 
 export function getActiveImageGenerationBindingId(settings: ImageGenerationSettings): string | undefined {

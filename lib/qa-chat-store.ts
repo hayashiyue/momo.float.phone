@@ -3,6 +3,7 @@ import { QA_TOOLS, formatQaToolSubtitle, type QaCreatedContent, type QaProposedC
 import { loadQaGithubConfig } from "./qa-github";
 import { commitQaFiles, revertQaCommit, type QaCommitResult } from "./qa-github-write";
 import { kvGet, kvRemove, kvSet, registerKvMigration } from "./kv-db";
+import { recordPerfTrace } from "./perf-trace";
 
 // ── 答疑 App 会话存储 ─────────────────────────────────
 // 模式与 mascot-chat-store 一致：裸 IndexedDB + 模块级单例 + subscribe/snapshot。
@@ -735,6 +736,9 @@ export async function sendQaMessage(
         return text.length > 4000 ? `${text.slice(0, 4000)}\n…（已截断，完整内容共 ${text.length.toLocaleString()} 字符）` : text;
     };
 
+    // 打点用的局部变量声明在 try 之外：finally 要读它们，块内 const 会作用域丢失
+    let perfQaT0 = 0;
+    let perfQaRoomCount = 0;
     try {
         const history = (getActiveSession()?.messages ?? [])
             .filter((m) => m.id !== assistantMsg.id && !m.error)
@@ -742,6 +746,9 @@ export async function sendQaMessage(
         const contextForTurn = sessionContext(sessions.find((s) => s.id === sessionId) ?? session);
 
         const autoCommit = loadQaGithubConfig()?.writeMode === "auto";
+        // 工坊只有一条组装链路（无时间线/记忆分段），本地耗时统一记在「组装」段
+        perfQaT0 = typeof performance !== "undefined" ? performance.now() : 0;
+        perfQaRoomCount = history.length;
         await callQaAgent(history, {
             signal: controller.signal,
             autoCommit,
@@ -942,6 +949,25 @@ export async function sendQaMessage(
             );
         }
     } finally {
+        // 工坊打点：本地段只有「组装」（含 history/context 组装与请求体序列化），
+        // 其余记 0；apiMs 记整轮 callQaAgent 往返（含工具轮次），是工坊「真实等待」。
+        try {
+            const active = getActiveSession();
+            const contextChars = sessionContext(active ?? session).reduce((sum, entry) => sum + entry.content.length, 0);
+            recordPerfTrace({
+                at: Date.now(),
+                source: "工坊",
+                roomCount: perfQaRoomCount,
+                segments: { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 },
+                localMs: 0,
+                apiMs: typeof performance !== "undefined" ? performance.now() - perfQaT0 : null,
+                aborted: controller.signal.aborted,
+                roomName: `工坊·${active?.title || "新对话"}`,
+                pickedCount: perfQaRoomCount,
+                promptMessageCount: perfQaRoomCount,
+                chars: { total: contextChars, preset: 0, worldBook: 0, memory: 0, historyAndRecent: contextChars },
+            });
+        } catch { /* 打点失败不影响主流程 */ }
         // 清掉挂起的尾随刷新：否则本轮结束后定时器会把旧 patch 再刷一次
         disposePaint();
         isGenerating = false;

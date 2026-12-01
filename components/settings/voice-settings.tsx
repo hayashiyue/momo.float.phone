@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback, useContext } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback, useContext } from "react";
+import { compareLabelNatural, loadApiSortMode } from "@/lib/api-groups";
 import { Plus, Play, Pause, AlertCircle, RefreshCw, FileEdit, Trash2, X, Check, Upload, List } from "lucide-react";
 import { SettingsContext } from "../phone-settings-app";
 import type { VoiceApiConfig } from "@/lib/settings-types";
@@ -619,6 +620,13 @@ export function VoiceSettings() {
         }
     };
 
+    // 排序只在渲染层做：configs state 必须保持存储顺序，否则 updateConfig 的
+    // persist(configs.map(...)) 会把名称序落库，连带改掉存储里的配置顺序。
+    const displayedConfigs = useMemo(() => {
+        if (loadApiSortMode() === "time") return configs;
+        return [...configs].sort((a, b) => compareLabelNatural(a.name || a.provider || "", b.name || b.provider || ""));
+    }, [configs]);
+
     if (!isLoaded) return null;
 
     return (
@@ -642,7 +650,7 @@ export function VoiceSettings() {
                 </div>
             ) : (
                 <div className="grid grid-cols-2 gap-3">
-                    {configs.map(config => (
+                    {displayedConfigs.map(config => (
                         <div
                             key={config.id}
                             className="ui-config-card min-w-0 cursor-pointer"

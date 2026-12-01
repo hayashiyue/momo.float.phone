@@ -7,8 +7,20 @@ import remarkGfm from "remark-gfm";
 // （** 后跟标点时要求前面是空格/标点，中文里前面通常是汉字），中文消息大量中招。
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
-import { AppWindow, ArrowDown, ArrowUp, BrushCleaning, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Drama, FileCode2, FileText, Gamepad2, GitCommitHorizontal, Github, Image as ImageIcon, Loader2, Menu, MoreVertical, Paperclip, Pencil, Pin, PinOff, Play, Plus, Square, Trash2, Wrench, X } from "lucide-react";
+import { AppWindow, ArrowDown, ArrowUp, BrushCleaning, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock, Copy, Drama, FileCode2, FileText, Gamepad2, GitCommitHorizontal, Github, Image as ImageIcon, Loader2, Menu, MoreVertical, Paperclip, Pencil, Pin, PinOff, Play, Plus, Square, Trash2, Wrench, X } from "lucide-react";
 import { getQaApiLogs, clearQaApiLogs, type DebugInfo } from "@/lib/api-log-store";
+import {
+  getPerfTraces,
+  clearPerfTraces,
+  formatPerfTracesForCopy,
+  formatSinglePerfTraceForCopy,
+  getPerfTraceSection,
+  subscribePerfTraces,
+  formatPerfMs,
+  PERF_TRACE_SLOW_SEGMENT_MS,
+  PERF_TRACE_SLOW_TOTAL_MS,
+  type PerfTrace,
+} from "@/lib/perf-trace";
 import { QaFileCard } from "@/components/qa-file-card";
 import { parseQaFileMarker } from "@/lib/qa-computer-tools";
 import { mdiHammerWrench } from "@mdi/js";
@@ -820,6 +832,7 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
   const [clearToolsOpen, setClearToolsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [apiLogOpen, setApiLogOpen] = useState(false);
+  const [perfOpen, setPerfOpen] = useState(false);
   /** 会话重命名弹窗：抽屉菜单里点「重命名」打开 */
   const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
@@ -925,24 +938,9 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
     return -1;
   }, [messages]);
 
-  // 点一下消息区：直接亮出按钮条（已在显示则收起）。
-  // 唤出时起一期 3.5 秒淡出，避免它永久挂在屏幕上。
-  const toggleNavVisible = useCallback(() => {
-    clearNavHideTimer();
-    setNavVisible((visible) => {
-      if (visible) return false;
-      armNavHideTimer(3500);
-      return true;
-    });
-  }, [clearNavHideTimer, armNavHideTimer]);
-
-  // 点面板里的跳转按钮：操作完续一期，连续点「上一条」也不会中途消失
-  const navJump = useCallback((index: number) => {
-    jumpToQaMessage(index);
-    armNavHideTimer(3500);
-  }, [jumpToQaMessage, armNavHideTimer]);
-
-  // 跳到第 N 条消息：滚动容器 + 高亮该条，跳转途中不被自动贴底拉回去
+  // ⚠️ 声明顺序不可重排：下面三个 const 被 toggleNavVisible / navJump 的依赖数组
+  // 直接引用，而 Hook 的依赖数组在那一行就地求值。若把它们移到后面，一进工坊就抛
+  // ReferenceError: Cannot access 'xx' before initialization（TDZ 暂时性死区）。
   const jumpToQaMessage = useCallback((index: number) => {
     const total = messages.length;
     if (total === 0) return;
@@ -961,8 +959,7 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
     setQaNavIndex(target);
   }, [messages]);
 
-  // 重排隐藏定时器：每次续期，菜单展开或拖动期间不清空，只在停手/收起后淡出。
-  // 用 useCallback 存进 ref 之外的普通函数即可——这里只在回调里调用，不进依赖数组。
+  // 重排隐藏定时器：每次续期，停手到点就淡出
   const armNavHideTimer = useCallback((delay = 2800) => {
     if (navHideTimerRef.current) window.clearTimeout(navHideTimerRef.current);
     navHideTimerRef.current = window.setTimeout(() => {
@@ -977,6 +974,23 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
       navHideTimerRef.current = null;
     }
   }, []);
+
+  // 点一下消息区：直接亮出按钮条（已在显示则收起）。
+  // 唤出时起一期 3.5 秒淡出，避免它永久挂在屏幕上。
+  const toggleNavVisible = useCallback(() => {
+    clearNavHideTimer();
+    setNavVisible((visible) => {
+      if (visible) return false;
+      armNavHideTimer(3500);
+      return true;
+    });
+  }, [clearNavHideTimer, armNavHideTimer]);
+
+  // 点面板里的跳转按钮：操作完续一期，连续点「上一条」也不会中途消失
+  const navJump = useCallback((index: number) => {
+    jumpToQaMessage(index);
+    armNavHideTimer(3500);
+  }, [jumpToQaMessage, armNavHideTimer]);
 
   // 自动滚动：用户上滚阅读时不拉回底部；同时按滚动位置更新导航条停靠条目。
   // 流式生成期间每 120ms 自动贴底，不能让导航球一直闪在旁边——只在用户
@@ -1176,6 +1190,16 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
         <div className="qa-header-left">
           <button type="button" className="qa-icon-btn" onClick={onClose} aria-label="返回">
             <ChevronLeft size={22} strokeWidth={1.75} />
+          </button>
+          {/* 与右侧三个按钮同款；左侧只有返回键，这里补一个图标让顶栏视觉平衡 */}
+          <button
+            type="button"
+            className="qa-icon-btn"
+            onClick={() => setPerfOpen(true)}
+            aria-label="生成耗时诊断"
+            title="查看最近的生成耗时与规模账单"
+          >
+            <Clock size={17} strokeWidth={1.75} />
           </button>
         </div>
         <div className="qa-header-center">
@@ -1724,6 +1748,10 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
         <QaApiLogSheet onClose={() => setApiLogOpen(false)} onNotice={onNotice} />
       )}
 
+      {perfOpen && (
+        <QaPerfTraceSheet onClose={() => setPerfOpen(false)} onNotice={onNotice} />
+      )}
+
       {repoSheetOpen && (
         <QaRepoSheet onClose={() => setRepoSheetOpen(false)} onSaved={refreshComposerMeta} />
       )}
@@ -1799,6 +1827,187 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
    工坊调用记录面板：右上角「调用记录」按钮进入，
    只展示工坊自己的 LLM 调用（与聊天页底层日志完全独立）。
    ══════════════════════════════════════════ */
+/* ══════════════════════════════════════════
+   生成耗时诊断面板：与「调用记录」平级的独立弹窗。
+   排版刻意复用调用记录那套类名与折叠结构，两个界面看起来像同一个系统。
+   ══════════════════════════════════════════ */
+/** 同一秒内可能有多条记录，用序号参与 key 保证唯一 */
+function traceKey(trace: PerfTrace): string {
+  return `${trace.at}:${trace.source}:${trace.localMs}:${trace.roomCount}`;
+}
+
+function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice?: (msg: string) => void }) {
+  const [traces, setTraces] = useState<PerfTrace[]>(() => getPerfTraces());
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
+
+  useEffect(() => {
+    // 用订阅而不是轮询：弹窗开着时若正好有一次生成结束，记录会立刻出现在列表里，
+    // 不必等到下一秒。unsubscribe 在卸载时摘掉，不留监听。
+    setTraces(getPerfTraces());
+    return subscribePerfTraces(() => setTraces(getPerfTraces()));
+  }, []);
+
+  const copyAll = () => {
+    navigator.clipboard?.writeText(formatPerfTracesForCopy()).then(
+      () => {
+        setCopiedAll(true);
+        onNotice?.("已复制全部诊断");
+        window.setTimeout(() => setCopiedAll(false), 1800);
+      },
+      () => setCopiedAll(false),
+    );
+  };
+
+  const copyOne = (trace: PerfTrace, index: number) => {
+    navigator.clipboard?.writeText(formatSinglePerfTraceForCopy(trace, index)).then(
+      () => {
+        setCopiedKey(traceKey(trace));
+        window.setTimeout(() => setCopiedKey(null), 1800);
+      },
+      () => setCopiedKey(null),
+    );
+  };
+
+  const formatClock = (at: number) => {
+    const d = new Date(at);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+
+  return (
+    <div className="qa-sheet-backdrop" onClick={onClose}>
+      <div className="qa-sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="qa-sheet-head">
+          <span className="qa-sheet-title">
+            <Clock size={16} /> 生成耗时诊断
+          </span>
+          <div className="qa-sheet-head-actions">
+            {traces.length > 0 && (
+              <>
+                <button type="button" className="qa-sheet-btn" onClick={copyAll}>
+                  {copiedAll ? "已复制" : "复制全部"}
+                </button>
+                <button
+                  type="button"
+                  className="qa-sheet-btn"
+                  onClick={() => { clearPerfTraces(); setTraces([]); }}
+                >
+                  清空
+                </button>
+              </>
+            )}
+            <button type="button" className="qa-icon-btn" onClick={onClose} aria-label="关闭">
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+        <div className="qa-sheet-body hide-scrollbar qa-log-body">
+          {traces.length === 0 ? (
+            <p className="qa-sheet-note">
+              还没有记录。在聊天室或工坊发一条消息，这里就会出现分段耗时与规模账单。
+            </p>
+          ) : (
+            <>
+              <p className="qa-sheet-note">
+                本地 = 手机自己准备提示词的耗时（这一段慢就是主线程被占满，按钮点不动、可能闪退）；API = 等模型返回的耗时（与手机无关）。点开单条可看完整账单并单独复制。
+              </p>
+              <div className="qa-log-list">
+                {traces.map((trace, index) => {
+                  const key = traceKey(trace);
+                  const isOpen = expandedKey === key;
+                  const isSlow = trace.localMs >= PERF_TRACE_SLOW_TOTAL_MS;
+                  return (
+                    <div key={key} className={`qa-log-item qa-perf-log-item${isSlow ? " is-slow" : ""}`}>
+                      {/* 折叠态与「调用记录」严格同一结构：只有时间 + 一行核心数字，
+                          其余全部收进 body。复制按钮也在 body 里，点开只是看，不会误复制。 */}
+                      <button
+                        type="button"
+                        className="qa-log-item-head"
+                        onClick={() => setExpandedKey(isOpen ? null : key)}
+                      >
+                        <div className="qa-log-item-meta">
+                          <span className="qa-log-item-time">{formatClock(trace.at)}</span>
+                          <span className="qa-log-item-detail">
+                            {trace.roomName || trace.source}
+                            {` · 本地 ${formatPerfMs(trace.localMs)}`}
+                            {` · API ${trace.apiMs == null ? "未返回" : formatPerfMs(trace.apiMs)}`}
+                          </span>
+                        </div>
+                        <ChevronRight size={15} className={isOpen ? "qa-log-chevron-open" : ""} />
+                      </button>
+                      {isOpen && (() => {
+                        const section = getPerfTraceSection(trace);
+                        return (
+                          <div className="qa-log-item-body">
+                            <div className="qa-log-label">耗时与规模</div>
+                            {/* 预设名抓在折叠里：名字经常很长，平时只显示 token，
+                                点开才看到是哪个预设。复制诊断不带名字。 */}
+                            <pre className="qa-log-response">{section.header.join("\n")}</pre>
+                            {section.presetLine && (
+                              <>
+                                <pre className="qa-log-response qa-perf-line">{section.presetLine}</pre>
+                                {section.presetName && (
+                                  <details className="qa-perf-books">
+                                    <summary>查看预设名称</summary>
+                                    <div className="qa-perf-books-list">
+                                      <div className="qa-perf-book-row">
+                                        <span className="qa-perf-book-tok">预设</span>
+                                        <span className="qa-perf-book-name">{section.presetName}</span>
+                                      </div>
+                                    </div>
+                                  </details>
+                                )}
+                              </>
+                            )}
+                            {section.worldBookLine && (
+                              <>
+                                <pre className="qa-log-response qa-perf-line">{section.worldBookLine}</pre>
+                                {section.worldBookDetail.length > 0 && (
+                                  <details className="qa-perf-books">
+                                    <summary>查看 {section.worldBookDetail.length} 本世界书明细</summary>
+                                    {/* 左右分栏：token 列定宽右对齐，书名列自动换行并悬挂缩进。
+                                        用 flex 而不是 <pre>，是为了让长书名折行后仍对齐在
+                                        自己那一格里，不会折回第 0 列跟下一条书名黏在一起。 */}
+                                    <div className="qa-perf-books-list">
+                                      {section.worldBookDetail.map((book, bookIndex) => (
+                                        <div className="qa-perf-book-row" key={`${key}-book-${bookIndex}`}>
+                                          <span className="qa-perf-book-tok">{book.tok}</span>
+                                          <span className="qa-perf-book-name">{book.name}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </details>
+                                )}
+                              </>
+                            )}
+                            {section.footer.length > 0 && (
+                              <pre className="qa-log-response qa-perf-line">{section.footer.join("\n")}</pre>
+                            )}
+                            <button
+                              type="button"
+                              className="qa-log-item-copy"
+                              onClick={() => copyOne(trace, index)}
+                            >
+                              {copiedKey === key ? <Check size={13} /> : <Copy size={13} />}
+                              <span>{copiedKey === key ? "已复制" : "复制这条诊断"}</span>
+                            </button>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function QaApiLogSheet({ onClose, onNotice }: { onClose: () => void; onNotice?: (msg: string) => void }) {
   const [logs, setLogs] = useState<DebugInfo[]>(() => [...getQaApiLogs()].reverse());
   const [expandedId, setExpandedId] = useState<string | null>(null);

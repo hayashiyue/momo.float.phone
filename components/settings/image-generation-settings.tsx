@@ -22,6 +22,7 @@ import {
     filterLikelyImageModels,
     generateImageFromConfiguredApi,
 } from "@/lib/image-generation-service";
+import { sortModelIds } from "@/lib/api-groups";
 import { Alert } from "@/components/ui/feedback";
 import { Input, Select, Textarea, Toggle } from "@/components/ui/form";
 import { ConfirmDialog, ContentDialog } from "@/components/ui/modal";
@@ -370,7 +371,8 @@ export function ImageGenerationSettings() {
         }
         setIsFetchingModels(true);
         try {
-            const fetched = await fetchImageGenerationModels(activeOpenAiPreset);
+            // 拉取结果原始顺序不可信，统一走 sortModelIds 自然序（2.5 在 2.6 之前）
+            const fetched = sortModelIds(await fetchImageGenerationModels(activeOpenAiPreset));
             setModels(fetched);
             setStatus({
                 success: true,
@@ -392,7 +394,7 @@ export function ImageGenerationSettings() {
         }
         setIsFetchingNaiModels(true);
         try {
-            const fetched = await fetchNovelAiModels(naiSettings.apiKey);
+            const fetched = sortModelIds(await fetchNovelAiModels(naiSettings.apiKey));
             setNaiModels(fetched);
             setNaiTokenStatus({
                 success: true,

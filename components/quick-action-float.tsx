@@ -25,7 +25,7 @@ import {
     saveImageGenerationSettings,
 } from "@/lib/settings-storage";
 import type { ApiConfig, BindingConfig, BindingSlot, WorldBookConfig, ImageGenerationSettings } from "@/lib/settings-types";
-import { buildGroupedApiView, createApiGroup, loadApiGroups, sortApiConfigsByName, sortModelIds, type ApiGroup } from "@/lib/api-groups";
+import { buildGroupedApiView, compareLabelNatural, createApiGroup, loadApiGroups, loadApiSortMode, sortApiConfigsByName, sortModelIds, type ApiGroup } from "@/lib/api-groups";
 import { useApiDrag } from "@/lib/use-api-drag";
 import { applyImageGenerationBinding, getActiveImageGenerationBindingId, getImageGenerationBindingOptions } from "@/lib/image-generation-binding";
 import { fetchImageGenerationModels, fetchNovelAiModels, filterLikelyImageModels, generateImageFromConfiguredApi } from "@/lib/image-generation-service";
@@ -113,7 +113,12 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         setApiConfigs(sortApiConfigsByName(loadApiConfigs()));
         setApiGroups(loadApiGroups());
         setImageSettings(loadImageGenerationSettings());
-        setWorldBooks(loadWorldBooks());
+        // 世界书同样按当前排序模式重排：与 API 设置页、全局绑定页三处口径一致。
+        // 写回永远走 loadWorldBooks() 的原始顺序，这里只是展示副本。
+        const nextWorldBooks = loadWorldBooks();
+        setWorldBooks(loadApiSortMode() === "time"
+            ? nextWorldBooks
+            : [...nextWorldBooks].sort((a, b) => compareLabelNatural(a.name, b.name)));
         setCharacters(nextCharacters);
         setSelectedCharId(prev => {
             if (prev && nextCharacters.some(character => character.id === prev)) return prev;
@@ -376,9 +381,11 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         try {
             if (action === "fetch") {
                 const nai = activeImageSettings.novelai;
-                const models = activeImageSettings.provider === "novelai"
+                // 拉取结果的原始顺序不可信（中转站随缘），统一走 sortModelIds 自然序：
+                // gpt-image-2.5 必须排在 2.6 之前，不能按版本号降序。
+                const models = sortModelIds(activeImageSettings.provider === "novelai"
                     ? nai?.customUrlEnabled ? [...NOVELAI_COMMON_MODELS] : await fetchNovelAiModels(nai?.apiKey || "")
-                    : filterLikelyImageModels(await fetchImageGenerationModels(activeImageSettings));
+                    : filterLikelyImageModels(await fetchImageGenerationModels(activeImageSettings)));
                 setImageModels(previous => ({ ...previous, [key]: models }));
                 status(true, activeImageSettings.provider === "novelai"
                     ? `已加载 ${models.length} 个常用模型${nai?.customUrlEnabled ? "，请确认中转站支持情况" : ""}`
@@ -808,19 +815,7 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                                     <span>{inheritApiLabel}</span>
                                     {!currentSlot.apiConfigId ? <Check size={15} /> : null}
                                 </button>
-                                {/* 「继承全局 / 未设置」必须常驻：建了文件夹之后，用户仍需要能把角色绑定
-                                        取消回继承状态。原先只在无文件夹的平铺分支渲染，建了文件夹就再也选不回去。 */}
-                                <button
-                                        type="button"
-                                        className="quick-action-option"
-                                        data-selected={!currentSlot.apiConfigId}
-                                        disabled={characterDisabled || modelBusy !== null}
-                                        onClick={() => updateApiConfig(undefined)}
-                                    >
-                                        <span>{inheritApiLabel}</span>
-                                        {!currentSlot.apiConfigId ? <Check size={15} /> : null}
-                                    </button>
-                                {apiConfigs.length === 0 ? (
+{apiConfigs.length === 0 ? (
                                     <div className="quick-action-empty">暂无 API 配置</div>
                                 ) : (
                                     // 空文件夹在角色/全局选择时没有意义，会变成一排点不动的孤立行；

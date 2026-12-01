@@ -9,6 +9,7 @@ import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import type { LlmRequestPayload } from "./chat-plugin-types";
 import type { Character } from "./character-types";
+import { recordPerfTrace } from "./perf-trace";
 import {
     ChatSession,
     ChatMessage,
@@ -1929,7 +1930,25 @@ export async function buildChatPromptMessages(
     userIdentity: ReturnType<typeof resolveUserIdentity>;
     toolsEnabled: boolean;
     coverRequest?: CoverRequest;
+    /** 耗时打点用的规模账单与本地分段耗时；仅诊断用，缺失不影响任何调用方 */
+    perf?: {
+        segments: { timeline: number; shortTerm: number; memory: number; assemble: number };
+        localMs: number;
+        roomName: string;
+        roomCount: number;
+        pickedCount: number;
+        promptMessageCount: number;
+        presetName?: string;
+        presetChars?: number;
+        worldBooks: { name: string; chars: number }[];
+        chars: { total: number; preset: number; worldBook: number; memory: number; historyAndRecent: number };
+    };
 }> {
+    // ── 耗时打点（只读诊断，全段 try/catch 兜底，不影响生成）──
+    const perfT0 = typeof performance !== "undefined" ? performance.now() : 0;
+    const perfMark = () => (typeof performance !== "undefined" ? performance.now() : 0);
+    const perfSegments = { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 };
+
     // 设置页可能在聊天室仍挂载时更新会话对象。每次组装提示词都重新读取落库状态，
     // 避免拉黑/解除拉黑刚切换后仍使用进入聊天室时的旧 session 快照。
     session = loadChatSessions().find(item => item.id === session.id) ?? session;
@@ -2005,6 +2024,7 @@ export async function buildChatPromptMessages(
     const toolsEnabled = enabledTools.length > 0
         && (options?.forceEnableTools === true || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
+    const perfTimelineStart = perfMark();
     const timeline = await loadNativeTimelineAsync(character.id, {
         appId: resolvedAppId as import("./settings-types").ContentAppId,
         userName: userIdentity?.name,
@@ -2012,6 +2032,8 @@ export async function buildChatPromptMessages(
         excludeChatSessionId: isOfflineMode ? undefined : session.id,
         promptTimestampOptions,
     });
+    perfSegments.timeline = perfMark() - perfTimelineStart;
+    const perfShortTermStart = perfMark();
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
         timeline,
         history: historyForPrompt,
@@ -2023,6 +2045,7 @@ export async function buildChatPromptMessages(
         userName: userIdentity?.name,
         promptTimestampOptions,
     });
+    perfSegments.shortTerm = perfMark() - perfShortTermStart;
     // 切片让出主线程：时间线装载与短期上下文准备在 10000 条消息的老房间里是重活，
     // 中间让一帧，按钮点击与渲染才有机会排进事件循环（点「停止」点不动的直接原因）。
     await new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -2037,12 +2060,14 @@ export async function buildChatPromptMessages(
         }
     }
 
+    const perfMemoryStart = perfMark();
     const [memResults, coreResults, musicLocal, musicCloud] = await Promise.all([
         retrieveMemoriesForPrompt(character.id, wbActivationContext, memConfig).catch(() => null),
         retrieveCoreMemoriesForPrompt(character.id, memConfig).catch(() => null),
         buildMusicLocalMacro(),
         buildMusicCloudMacro(),
     ]);
+    perfSegments.memory = perfMark() - perfMemoryStart;
 
     const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
     const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
@@ -2071,6 +2096,7 @@ export async function buildChatPromptMessages(
         )
         : "";
 
+    const perfAssembleStart = perfMark();
     const llmMessages = assemblePromptPayload({
         character,
         history: promptHistory,
@@ -2114,6 +2140,7 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    perfSegments.assemble = perfMark() - perfAssembleStart;
     if (chineseThinkingEnabled) {
         llmMessages.push({ role: "system", content: buildChineseThinkingPrompt(
             userIdentity?.name || "你", preset?.online_thinking_tag?.trim() || "thinking", [character.name],
@@ -2181,7 +2208,53 @@ export async function buildChatPromptMessages(
     }
     appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt);
 
-    return { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest };
+    // 规模账单：只做一次字符累加（字符串长度读取，零解析成本），供耗时诊断用。
+    // 这里刻意不 estimateTokens——那要走正则，会把这趟诊断变成新的开销。
+    const perfCountChars = (text: string): number => text.length;
+    const perfTotalChars = llmMessages.reduce((sum, message) => sum + perfCountChars(message.content ?? ""), 0);
+    // 逐本统计世界书：用户据此判断哪本占得太多、要不要摘掉
+    const perfWorldBooks = worldBooks.map(book => ({
+        name: book.name || "未命名世界书",
+        chars: (book.entries ?? []).reduce((inner, entry) => inner + perfCountChars(entry.content ?? ""), 0),
+    }));
+    const perfWorldBookChars = perfWorldBooks.reduce((sum, book) => sum + book.chars, 0);
+    const perfMemoryChars = perfCountChars(longTermMemories) + perfCountChars(coreMemories);
+    const perfHistoryChars = promptHistory.reduce((sum, message) => sum + perfCountChars(message.content ?? ""), 0);
+    const perfRecentChars = recentBlocks.reduce((sum, block) => sum + perfCountChars(block.content ?? ""), 0);
+    const perfPresetChars = Math.max(0, perfTotalChars - perfWorldBookChars - perfMemoryChars - perfHistoryChars - perfRecentChars);
+
+    return {
+        llmMessages,
+        character,
+        config,
+        preset,
+        regexes,
+        userIdentity,
+        toolsEnabled,
+        coverRequest,
+        perf: {
+            segments: { ...perfSegments },
+            localMs: perfMark() - perfT0,
+            roomName: session.isGroup
+                ? `群聊·${session.groupName || "群聊"}(${(session.participantIds?.length ?? 0) + 1}人)`
+                : `单聊·${session.alias?.trim() || character.name}`,
+            // roomCount 是房间存量（仅参考），pickedCount / promptMessageCount 才是这次真正发出去的
+            roomCount: history.length,
+            pickedCount: promptHistory.length,
+            promptMessageCount: llmMessages.length,
+            presetName: preset?.name || (preset?.builtIn ? "内置预设" : undefined),
+            presetChars: perfPresetChars,
+            // 逐本世界书 + 各自字符数：用户据此决定留哪本、删哪本
+            worldBooks: perfWorldBooks,
+            chars: {
+                total: perfTotalChars,
+                preset: perfPresetChars,
+                worldBook: perfWorldBookChars,
+                memory: perfMemoryChars,
+                historyAndRecent: perfHistoryChars + perfRecentChars,
+            },
+        },
+    };
 }
 
 export type ChatCompletionCallbacks = {
@@ -2732,6 +2805,31 @@ export async function generateChatCompletion(
         return await generateChatCompletionCore(session, history, options, callbacks, bailoutRef);
     } catch (err) {
         if (options?.signal?.aborted) bailoutRef.shortcutCancelled = true;
+        // 失败/中断那次同样要留记录：卡死之后用户点停止，正是最需要诊断的场景。
+        // 取完立刻置空：recordOnce 已经记过的那次会先清空它，这里读到 null 就不再重复记，
+        // 保证「一次生成严格只留一条记录」。
+        const snapshot = lastCorePerf;
+        lastCorePerf = null;
+        if (snapshot) {
+            try {
+                recordPerfTrace({
+                    at: snapshot.at,
+                    source: session.isGroup ? "群聊" : `单聊·${session.alias?.trim() || session.contactId}`,
+                    roomCount: snapshot.roomCount,
+                    segments: snapshot.perf?.segments ?? { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 },
+                    localMs: snapshot.perf?.localMs ?? 0,
+                    apiMs: null,
+                    aborted: true,
+                    roomName: snapshot.perf?.roomName,
+                    pickedCount: snapshot.perf?.pickedCount,
+                    promptMessageCount: snapshot.perf?.promptMessageCount,
+                    presetName: snapshot.perf?.presetName,
+                    presetChars: snapshot.perf?.presetChars,
+                    worldBooks: snapshot.perf?.worldBooks,
+                    chars: snapshot.perf?.chars,
+                });
+            } catch { /* 打点失败不影响主流程 */ }
+        }
         throw err;
     } finally {
         bailoutRef.closed = true;
@@ -2743,6 +2841,24 @@ export async function generateChatCompletion(
     }
 }
 
+/** 上一次 buildChatPromptMessages 的 perf 快照，供外层 catch 补记失败那次 */
+let lastCorePerf: {
+    perf: {
+        segments: { timeline: number; shortTerm: number; memory: number; assemble: number };
+        localMs: number;
+        roomName: string;
+        roomCount: number;
+        pickedCount: number;
+        promptMessageCount: number;
+        presetName?: string;
+        presetChars?: number;
+        worldBooks: { name: string; chars: number }[];
+        chars: { total: number; preset: number; worldBook: number; memory: number; historyAndRecent: number };
+    } | undefined;
+    at: number;
+    roomCount: number;
+} | null = null;
+
 async function generateChatCompletionCore(
     session: ChatSession,
     history: ChatMessage[],
@@ -2750,7 +2866,39 @@ async function generateChatCompletionCore(
     callbacks: ChatCompletionCallbacks | undefined,
     bailoutRef: ReplyBailoutRef,
 ): Promise<ChatCompletionResult> {
-    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest } = await buildChatPromptMessages(session, history, options);
+    const built = await buildChatPromptMessages(session, history, options);
+    // 暂存本次的 perf，供外层 catch 在报错/中断时补记一条（否则失败那次完全没有记录，
+    // 而「卡死之后用户点了停止」恰恰是最需要诊断的场景）。
+    lastCorePerf = { perf: built.perf, at: Date.now(), roomCount: built.perf?.roomCount ?? history.length };
+    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest } = built;
+    // API 网络段起点：必须取在本地组装「之后」，否则会把组装耗时也算进 API 等待里，
+    // 让「本地卡」与「服务器慢」混成一个数字，打点就失去了分辨力。
+    const perfApiStart = typeof performance !== "undefined" ? performance.now() : 0;
+    const perf = built.perf;
+    // 一次生成只记一条完整记录：本地四段 + API 耗时 + 规模账单合并在一起，
+    // 避免拆成两条把 20 条额度占满、也要避免看不到完整的「案发现场」。
+    const recordOnce = (aborted: boolean, apiMs: number | null) => {
+        // 先清快照：记过一次后，外层 catch 就不该再拿同一份数据补记第二条。
+        lastCorePerf = null;
+        try {
+            recordPerfTrace({
+                at: Date.now(),
+                source: session.isGroup ? "群聊" : `单聊·${character.name}`,
+                roomCount: perf?.roomCount ?? history.length,
+                segments: perf?.segments ?? { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 },
+                localMs: perf?.localMs ?? 0,
+                apiMs,
+                aborted,
+                roomName: perf?.roomName,
+                pickedCount: perf?.pickedCount,
+                promptMessageCount: perf?.promptMessageCount,
+                presetName: perf?.presetName,
+                presetChars: perf?.presetChars,
+                worldBooks: perf?.worldBooks,
+                chars: perf?.chars,
+            });
+        } catch { /* 打点失败不影响生成 */ }
+    };
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
     // 追问有自己的排期时兜底（followup:key），这里只为普通回复生成挂单。
@@ -2799,19 +2947,27 @@ async function generateChatCompletionCore(
     }
 
     if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
-        return generateNativeChatCompletion({
-            session,
-            llmMessages,
-            character,
-            config,
-            preset,
-            regexes,
-            userIdentity,
-            options,
-            callbacks,
-            bailoutRef,
-            coverRequest,
-        });
+        // 原生工具走独立分支并从这里就 return，不会经过下面的 recordOnce。
+        // 这里补一次，保证「开不开原生工具」都每次生成都留下一条记录。
+        let nativeResult: ChatCompletionResult | null = null;
+        try {
+            nativeResult = await generateNativeChatCompletion({
+                session,
+                llmMessages,
+                character,
+                config,
+                preset,
+                regexes,
+                userIdentity,
+                options,
+                callbacks,
+                bailoutRef,
+                coverRequest,
+            });
+            return nativeResult;
+        } finally {
+            recordOnce(nativeResult == null, typeof performance !== "undefined" ? performance.now() - perfApiStart : null);
+        }
     }
 
     // ── Tool calling loop with real-time callbacks ──
@@ -2856,6 +3012,11 @@ async function generateChatCompletionCore(
                     // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
                     onReasoning: onlineThinking.enabled ? undefined : callbacks?.onReasoning,
                 });
+            }
+            // 首轮请求拿到回复即为「API 网络段」的真实耗时；只在首轮合并记一条，
+            // 后续工具轮次是同一轮生成的延续，不重复记录。
+            if (round === 0) {
+                recordOnce(false, typeof performance !== "undefined" ? performance.now() - perfApiStart : null);
             }
         } catch (err) {
             const errMsg = `⚠️ 回复生成失败: ${err instanceof Error ? err.message : String(err)}`;
@@ -3108,6 +3269,10 @@ async function generateChatCompletionCore(
             }
         }
     }
+
+    // 普通文本分支的收官打点。原生工具分支在自己的 finally 里已经记过，
+    // 走不到这里；异常路径由外层 catch 补记。三处互斥，一次生成只留一条。
+    recordOnce(false, typeof performance !== "undefined" ? performance.now() - perfApiStart : null);
 
     // Memory: increment event counter + check if summarization needed (non-blocking)
     // 延迟 6 秒再触发：总结要读整条原生时间线，刚生成完的那一刻正是气泡渲染与
