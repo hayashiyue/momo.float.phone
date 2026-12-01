@@ -2181,6 +2181,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     // useLayoutEffect: runs synchronously after DOM mutation, before browser paint
     // Prevents flash of wrong scroll position, works reliably under transform: scale()
     const displayMessages = useMemo(() => {
+        // messages 出自 loadChatMessages（内部已按 order/time 排好序），没有瞬时消息时
+        // 直接返回，省掉每次状态变化都对整段历史重排一遍 compareChatMessages。
+        if (transientMessages.length === 0) return messages;
         return [...messages, ...transientMessages]
             .map((msg, index) => ({ msg, index }))
             .sort((a, b) => {
@@ -5769,6 +5772,34 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return projected;
     }, [dedupedMessages, normalizeDisplayParts, renderDisplayText]);
 
+    // 渲染元数据预计算：把原先散在 .map 里逐条重算的正则/文本清洗一次性算完，
+    // 渲染时按 idx 直接 O(1) 读取。流式期间每次预览刷新都会让整个列表重渲染，
+    // 不预计算就等于每帧对每条可见消息重跑一遍全文正则。
+    const projectedMessageRenderMeta = useMemo(() => {
+        const displayContents: string[] = [];
+        const flowVisibleContents: string[] = [];
+        const htmlPreviewFlags: boolean[] = [];
+        const hiddenFlags: boolean[] = [];
+        const mediaFlags: boolean[] = [];
+        const prevVisibleIndices: (number | null)[] = [];
+        let lastVisibleIdx: number | null = null;
+        for (let idx = 0; idx < projectedMessages.length; idx += 1) {
+            const msg = projectedMessages[idx];
+            const displayContent = getMessageDisplayContent(msg);
+            const hidden = isHiddenChatFlowMessage(msg, displayContent);
+            const visibleContent = getChatFlowVisibleContent(msg, displayContent);
+            const isStandaloneHtml = !msg.mediaType && isStandaloneHtmlPreviewContent(displayContent);
+            displayContents.push(displayContent);
+            flowVisibleContents.push(visibleContent);
+            htmlPreviewFlags.push(isStandaloneHtml);
+            hiddenFlags.push(hidden);
+            mediaFlags.push(isChatVisualMedia(msg) || (!!msg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(msg.mediaType)) || isStandaloneHtml);
+            prevVisibleIndices.push(lastVisibleIdx);
+            if (!hidden) lastVisibleIdx = idx;
+        }
+        return { displayContents, flowVisibleContents, htmlPreviewFlags, hiddenFlags, mediaFlags, prevVisibleIndices };
+    }, [projectedMessages, getMessageDisplayContent]);
+
     // Build a map: startMsgId → { startIdx, endIdx, duration }
     // and a set of all message indices that belong to a voice call group
     const voiceCallGroups = useMemo(() => {
@@ -6491,29 +6522,23 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
                     const renderMsg = msg;
                     const isSystemInstruction = isSystemInstructionMessage(renderMsg);
                     const isCompactSystemInstruction = isSystemInstruction && renderMsg.mediaData?.compactSystemInstruction === true;
-                    const bubbleDisplayContent = getMessageDisplayContent(renderMsg);
-                    let prevVisibleMsg: RenderChatMessage | null = null;
-                    for (let prevIdx = idx - 1; prevIdx >= 0; prevIdx -= 1) {
-                        if (voiceCallGroups.memberSet.has(prevIdx)) continue;
-                        const candidate = projectedMessages[prevIdx];
-                        const candidateDisplayContent = getMessageDisplayContent(candidate);
-                        if (isHiddenChatFlowMessage(candidate, candidateDisplayContent)) continue;
-                        prevVisibleMsg = candidate;
-                        break;
-                    }
+                    // 元数据一律读 projectedMessageRenderMeta 预计算的结果，不在这里逐条重跑正则
+                    const bubbleDisplayContent = projectedMessageRenderMeta.displayContents[idx];
+                    const prevVisibleIdx = projectedMessageRenderMeta.prevVisibleIndices[idx];
+                    const prevVisibleMsg: RenderChatMessage | null = prevVisibleIdx !== null ? projectedMessages[prevVisibleIdx] : null;
                     const showTime = shouldShowTimestamp(msg.createdAt, prevVisibleMsg?.createdAt ?? null);
                     const isConsecutive = prevVisibleMsg && !showTime && uiRole(prevVisibleMsg) === uiRole(msg) && uiRole(msg) !== "system"
                         && (!session.isGroup || prevVisibleMsg.senderCharacterId === msg.senderCharacterId);
                     // Hide bubbles with no visible content (empty text, stripped music tags, etc.)
-                    const visibleContent = getChatFlowVisibleContent(renderMsg, bubbleDisplayContent);
-                    const isVisualMedia = isChatVisualMedia(renderMsg);
-                    const hiddenEmpty = isHiddenChatFlowMessage(renderMsg, bubbleDisplayContent);
+                    const visibleContent = projectedMessageRenderMeta.flowVisibleContents[idx];
+                    const isVisualMedia = projectedMessageRenderMeta.mediaFlags[idx];
+                    const hiddenEmpty = projectedMessageRenderMeta.hiddenFlags[idx];
                     const hasFoldedPanel = !!(renderMsg.statusPanel || renderMsg.innerMonologue);
                     // 内心卡片只展示本轮实际输出的状态值；旧数据没有 freshStateValues 时回退到合并快照
                     const cardStateValues = msg.freshStateValues ?? msg.stateValues;
                     const isSilentThought = !visibleContent && !renderMsg.mediaType && hasFoldedPanel && msg.role !== "user";
-                    const isStandaloneHtmlPreview = !renderMsg.mediaType && isStandaloneHtmlPreviewContent(bubbleDisplayContent);
-                    const isMediaBubble = (renderMsg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(renderMsg.mediaType)) || isStandaloneHtmlPreview;
+                    const isStandaloneHtmlPreview = projectedMessageRenderMeta.htmlPreviewFlags[idx];
+                    const isMediaBubble = projectedMessageRenderMeta.mediaFlags[idx];
                     // Empty bubble: no visible content AND no visual media AND no folded panel.
                     const isEmptyBubble = !isVisualMedia && !visibleContent && uiRole(msg) !== "system" && !hasFoldedPanel;
                     const selectableStoredId = getSelectableStoredMessageId(msg);

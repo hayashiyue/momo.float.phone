@@ -66,8 +66,19 @@ export async function readImageStreamResult(response: Response, controller: Abor
   const decoder = new TextDecoder();
   let buffer = "";
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  // 平台强杀（Netlify 60s 硬上限）后，WebKit 的 reader.read() 可能既不 resolve
+  // 也不 reject，只有 25s idle 重置会被心跳无限推迟，界面永久转圈。
+  // 这里加一条不受心跳影响的总 deadline，到点主动 abort 让调用方的 catch 收尾。
+  const totalDeadline = Date.now() + 62_000;
+  // 总 deadline 只在循环外建一个定时器：到点直接 abort，reader.read() 会随之 reject。
+  // 循环内改用「读之前先看时间」的廉价判断，避免每个 chunk 都新建 Promise 与定时器、
+  // 把未触发的闭包整条挂在 race 链上。
+  const deadlineTimer = setTimeout(() => controller.abort(), 62_000);
   try {
     for (;;) {
+      if (Date.now() > totalDeadline) {
+        throw new Error("图片结果传输总时长超限，已中止等待。");
+      }
       idleTimer = setTimeout(() => controller.abort(), 25_000);
       const { done, value } = await reader.read();
       clearTimeout(idleTimer);
@@ -85,6 +96,7 @@ export async function readImageStreamResult(response: Response, controller: Abor
     }
   } finally {
     clearTimeout(idleTimer);
+    clearTimeout(deadlineTimer);
     void reader.cancel().catch(() => {});
     reader.releaseLock();
   }

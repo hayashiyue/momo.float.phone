@@ -111,9 +111,31 @@ class ChatPluginRuntime {
         }
         // 崩溃循环保护：连续三次启动未走完插件加载 → 自动进入安全模式。
         // 正常关闭页面（pagehide）会清除计数，避免 iOS 快速开关 App 误触发。
-        window.addEventListener("pagehide", () => kvRemove(BOOT_GUARD_KEY));
-        const guard = Number(kvGet(BOOT_GUARD_KEY) || "0");
-        if (guard >= 3) {
+        // 切后台不算「启动崩溃」：iOS PWA 从后台被冻结/强杀时经常不触发 pagehide，
+        // 只认 pagehide 会让正常使用累计到 3 次就永久停摆全部插件。
+        const clearBootGuard = () => kvRemove(BOOT_GUARD_KEY);
+        window.addEventListener("pagehide", clearBootGuard);
+        window.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "hidden") clearBootGuard();
+        });
+        const guardRaw = kvGet(BOOT_GUARD_KEY);
+        // 旧版本存的是纯数字字符串（"1" / "2"），JSON.parse 会得到 number 而非对象；
+        // 非法 JSON 也会直接抛异常中断插件启动。两种情况都要兜底成「无计数」。
+        let guardCount = 0;
+        let guardTs = 0;
+        if (guardRaw) {
+            try {
+                const parsed: unknown = JSON.parse(guardRaw);
+                if (parsed && typeof parsed === "object") {
+                    const record = parsed as { count?: unknown; ts?: unknown };
+                    if (typeof record.count === "number" && Number.isFinite(record.count)) guardCount = record.count;
+                    if (typeof record.ts === "number" && Number.isFinite(record.ts)) guardTs = record.ts;
+                }
+            } catch { /* 非法值按无计数处理 */ }
+        }
+        // 只有 2 分钟内的连续中断才算崩溃循环：隔了很久再进 App，计数自然作废。
+        const isCrashLoop = guardCount >= 3 && Date.now() - guardTs < 2 * 60 * 1000;
+        if (isCrashLoop) {
             setChatPluginSafeMode(true);
             kvRemove(BOOT_GUARD_KEY);
             recordChatPluginLog({
@@ -124,13 +146,19 @@ class ChatPluginRuntime {
             this.finishStart();
             return;
         }
-        kvSet(BOOT_GUARD_KEY, String(guard + 1));
+        kvSet(BOOT_GUARD_KEY, JSON.stringify({ count: guardCount + 1, ts: Date.now() }));
 
         const bus = getChatPluginHookBus();
         bus.onAutoDisable = (pluginId) => { void this.stopPlugin(pluginId); };
 
         for (const installed of loadChatPlugins()) {
-            if (installed.enabled) await this.startPlugin(installed);
+            if (!installed.enabled) continue;
+            // 单个插件 5 秒内没起完就跳过：一个卡住的插件不能堵死整条启动链，
+            // 否则后面的插件全不加载、L135 的计数清除也永远走不到。
+            await Promise.race([
+                this.startPlugin(installed),
+                new Promise<void>(resolve => setTimeout(resolve, 5000)),
+            ]);
         }
         kvRemove(BOOT_GUARD_KEY);
         this.finishStart();

@@ -7,7 +7,7 @@ import remarkGfm from "remark-gfm";
 // （** 后跟标点时要求前面是空格/标点，中文里前面通常是汉字），中文消息大量中招。
 import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
-import { AppWindow, ArrowUp, BrushCleaning, Check, ChevronLeft, ChevronRight, Copy, Drama, FileCode2, FileText, Gamepad2, Github, Image as ImageIcon, Loader2, Menu, MoreVertical, Paperclip, Pencil, Pin, PinOff, Play, Plus, Square, Trash2, Wrench, X } from "lucide-react";
+import { AppWindow, ArrowDown, ArrowUp, BrushCleaning, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Copy, Drama, FileCode2, FileText, Gamepad2, GitCommitHorizontal, Github, Image as ImageIcon, Loader2, Menu, MoreVertical, Paperclip, Pencil, Pin, PinOff, Play, Plus, Square, Trash2, Wrench, X } from "lucide-react";
 import { getQaApiLogs, clearQaApiLogs, type DebugInfo } from "@/lib/api-log-store";
 import { QaFileCard } from "@/components/qa-file-card";
 import { parseQaFileMarker } from "@/lib/qa-computer-tools";
@@ -897,17 +897,121 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
   const createdContent = useMemo(() => activeSession?.createdContent ?? [], [activeSession]);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewItem, setPreviewItem] = useState<QaCreatedContent | null>(null);
+  // 消息导航条当前停在哪一条（跟随滚动更新，点击按钮时跳转并高亮）
+  const [qaNavIndex, setQaNavIndex] = useState(-1);
+  // 消息导航条：固定在右侧留白带中部，平时不出现——点一下消息区才露出来，
+  // 停手约 3 秒自动淡出。不做拖动（拖拽态要额外维护坐标与边界夹取，
+  // 而固定位置已经能避开正文与输入栏，收益不值这个复杂度）。
+  const [navVisible, setNavVisible] = useState(false);
+  const navHideTimerRef = useRef<number | null>(null);
+  const navRafRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (navHideTimerRef.current) window.clearTimeout(navHideTimerRef.current);
+    if (navRafRef.current !== null) window.cancelAnimationFrame(navRafRef.current);
+  }, []);
   const previewApp = useMemo(
     () => (previewItem?.type === "app" ? getInstalledCustomApp(previewItem.refId) : null),
     [previewItem],
   );
 
-  // 自动滚动：用户上滚阅读时不拉回底部
+  // 最后一条带提交卡片的消息下标（-1 = 本次对话还没提交过）。
+  // 提交卡片只在生成它的那条消息里，往后翻容易被新消息顶走，给一个直达入口——
+  // 不满意时不必回 GitHub 云端，直接跳到卡片上点「撤销」。
+  const lastCommitIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].pendingCommit) return i;
+    }
+    return -1;
+  }, [messages]);
+
+  // 点一下消息区：直接亮出按钮条（已在显示则收起）。
+  // 唤出时起一期 3.5 秒淡出，避免它永久挂在屏幕上。
+  const toggleNavVisible = useCallback(() => {
+    clearNavHideTimer();
+    setNavVisible((visible) => {
+      if (visible) return false;
+      armNavHideTimer(3500);
+      return true;
+    });
+  }, [clearNavHideTimer, armNavHideTimer]);
+
+  // 点面板里的跳转按钮：操作完续一期，连续点「上一条」也不会中途消失
+  const navJump = useCallback((index: number) => {
+    jumpToQaMessage(index);
+    armNavHideTimer(3500);
+  }, [jumpToQaMessage, armNavHideTimer]);
+
+  // 跳到第 N 条消息：滚动容器 + 高亮该条，跳转途中不被自动贴底拉回去
+  const jumpToQaMessage = useCallback((index: number) => {
+    const total = messages.length;
+    if (total === 0) return;
+    const target = Math.max(0, Math.min(index, total - 1));
+    const msg = messages[target];
+    const el = bodyRef.current;
+    if (el && msg) {
+      stickToBottomRef.current = false;
+      const node = el.querySelector<HTMLElement>(`#qa-msg-${msg.id}`);
+      if (node) {
+        const elTop = el.getBoundingClientRect().top;
+        const nodeTop = node.getBoundingClientRect().top;
+        el.scrollTop += nodeTop - elTop - 12;
+      }
+    }
+    setQaNavIndex(target);
+  }, [messages]);
+
+  // 重排隐藏定时器：每次续期，菜单展开或拖动期间不清空，只在停手/收起后淡出。
+  // 用 useCallback 存进 ref 之外的普通函数即可——这里只在回调里调用，不进依赖数组。
+  const armNavHideTimer = useCallback((delay = 2800) => {
+    if (navHideTimerRef.current) window.clearTimeout(navHideTimerRef.current);
+    navHideTimerRef.current = window.setTimeout(() => {
+      navHideTimerRef.current = null;
+      setNavVisible(false);
+    }, delay);
+  }, []);
+
+  const clearNavHideTimer = useCallback(() => {
+    if (navHideTimerRef.current) {
+      window.clearTimeout(navHideTimerRef.current);
+      navHideTimerRef.current = null;
+    }
+  }, []);
+
+  // 自动滚动：用户上滚阅读时不拉回底部；同时按滚动位置更新导航条停靠条目。
+  // 流式生成期间每 120ms 自动贴底，不能让导航球一直闪在旁边——只在用户
+  // 自己滑动翻看历史时才显现，所以贴底 + 生成中直接跳过。
   const handleScroll = useCallback(() => {
     const el = bodyRef.current;
     if (!el) return;
     stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-  }, []);
+
+    const autoStick = stickToBottomRef.current && snapshot.isGenerating;
+    if (autoStick) {
+      setQaNavIndex(messages.length - 1);
+      return;
+    }
+
+    // 滚动不再主动显现导航条——按需求「平时滑动不露，点一下内容才露」。
+    // 只更新当前停靠条目，供点亮后显示正确的序号。
+
+    // 找当前视口顶部所在的那一条：放在 rAF 里，避免每次 scroll 都同步量 DOM
+    // （手指滑动时 scroll 每秒触发几十次，同步 getBoundingClientRect 会强制重排掉帧）
+    if (navRafRef.current !== null) return;
+    navRafRef.current = window.requestAnimationFrame(() => {
+      navRafRef.current = null;
+      const node = bodyRef.current;
+      if (!node) return;
+      const elTop = node.getBoundingClientRect().top;
+      let found = -1;
+      for (let i = 0; i < messages.length; i += 1) {
+        const target = node.querySelector<HTMLElement>(`#qa-msg-${messages[i].id}`);
+        if (!target) continue;
+        if (target.getBoundingClientRect().bottom > elTop + 4) { found = i; break; }
+      }
+      if (found >= 0) setQaNavIndex(found);
+    });
+  }, [messages, snapshot.isGenerating]);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -1103,7 +1207,22 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
         </div>
       </header>
 
-      <div className="qa-body hide-scrollbar" ref={bodyRef} onScroll={handleScroll}>
+      {/* 轻点消息区即唤出右侧导航条（再点收起，停手 3.5 秒自动淡出）。
+          只放过真正的交互控件；正文段落本身可以点——工坊回复是全宽文档流，
+          把 .qa-markdown 也排除掉的话屏幕中间 90% 面积都点不出导航条。 */}
+      <div
+        className="qa-body hide-scrollbar"
+        ref={bodyRef}
+        onScroll={handleScroll}
+        onClick={(event) => {
+          const target = event.target as HTMLElement;
+          if (target.closest("button, a, input, textarea, select, img, pre, code, .qa-tool-row, .qa-commit-card, .qa-file-card")) return;
+          // 长按选字复制后松手也会派发 click，此时不该开关导航条
+          const selection = typeof window !== "undefined" ? window.getSelection() : null;
+          if (selection && !selection.isCollapsed) return;
+          toggleNavVisible();
+        }}
+      >
         {messages.length === 0 ? (
           <div className="qa-welcome">
             <div className="qa-welcome-badge" aria-hidden>
@@ -1141,11 +1260,90 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
         ) : (
           <div className="qa-messages">
             {messages.map((msg) => (
-              <QaMessageItem key={msg.id} msg={msg} isStreaming={msg.id === streamingMsgId} onRetry={handleRetry} onViewImage={setViewerImage} onCopy={handleCopyMessage} onEdit={handleEditMessage} />
+              <div key={msg.id} id={`qa-msg-${msg.id}`} data-qa-msg-role={msg.role}>
+                <QaMessageItem msg={msg} isStreaming={msg.id === streamingMsgId} onRetry={handleRetry} onViewImage={setViewerImage} onCopy={handleCopyMessage} onEdit={handleEditMessage} />
+              </div>
             ))}
           </div>
+
         )}
       </div>
+
+      {/* 消息导航条：轻点消息区亮出，再点收起或停手 3.5 秒淡出。
+          挂在 .qa-stage 下而非 .qa-body 里——后者是滚动容器，绝对定位会跟着内容滚走。 */}
+      {messages.length > 1 && (
+        <div
+          className={`qa-nav-ball ${navVisible ? "is-visible" : ""}`}
+          role="group"
+          aria-label="消息导航"
+        >
+          <button
+            type="button"
+            className="qa-nav-ball-btn"
+            aria-label="跳到最顶部"
+            title="跳到最顶部"
+            disabled={qaNavIndex <= 0}
+            onClick={() => {
+              stickToBottomRef.current = false;
+              const el = bodyRef.current;
+              if (el) el.scrollTop = 0;
+              setQaNavIndex(0);
+              armNavHideTimer(3500);
+            }}
+          >
+            <ArrowUp size={15} strokeWidth={2.2} />
+          </button>
+          <button
+            type="button"
+            className="qa-nav-ball-btn"
+            aria-label="上一条消息"
+            title="上一条"
+            disabled={qaNavIndex <= 0}
+            onClick={() => navJump(qaNavIndex - 1)}
+          >
+            <ChevronUp size={15} strokeWidth={2.2} />
+          </button>
+          <span className="qa-nav-ball-count">
+            {qaNavIndex >= 0 ? Math.min(qaNavIndex + 1, messages.length) : 1}/{messages.length}
+          </span>
+          <button
+            type="button"
+            className="qa-nav-ball-btn"
+            aria-label="下一条消息"
+            title="下一条"
+            disabled={qaNavIndex >= messages.length - 1}
+            onClick={() => navJump(qaNavIndex + 1)}
+          >
+            <ChevronDown size={15} strokeWidth={2.2} />
+          </button>
+          <button
+            type="button"
+            className="qa-nav-ball-btn"
+            aria-label="跳到最底部"
+            title="跳到最底"
+            onClick={() => {
+              stickToBottomRef.current = true;
+              const el = bodyRef.current;
+              if (el) el.scrollTop = el.scrollHeight;
+              setQaNavIndex(messages.length - 1);
+              armNavHideTimer(3500);
+            }}
+          >
+            <ArrowDown size={15} strokeWidth={2.2} />
+          </button>
+          {lastCommitIndex >= 0 && (
+            <button
+              type="button"
+              className="qa-nav-ball-btn"
+              aria-label="跳到上次提交卡片"
+              title="跳到上次提交卡片（可在这里撤销）"
+              onClick={() => navJump(lastCommitIndex)}
+            >
+              <GitCommitHorizontal size={15} strokeWidth={2.2} />
+            </button>
+          )}
+        </div>
+      )}
 
       <footer className="qa-composer-wrap">
         <div className={`qa-composer ${snapshot.isGenerating ? "is-generating" : ""}`}>

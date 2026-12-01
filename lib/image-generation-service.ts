@@ -85,8 +85,14 @@ async function recoverImageResult(key: string, result: PendingImageResult, signa
     return { ...downloaded, revisedPrompt: result.revisedPrompt };
   } catch (error) {
     throwIfAborted(signal);
+    // 下载已生成的图再次失败：地址几乎必然已过期，必须立即作废这条 pending。
+    // 否则同一个提示词（如设置页固定文案的「测试生图」）无论切直连还是代发，
+    // 都会在 generateImageDirect / generateImageViaServer 里被
+    // `if (pending) return recoverImageResult(...)` 短路拦截，根本不发请求，
+    // 表现为「切什么模式都失败、API 后台零记录、却提示已生成」的死锁。
+    savePendingResult(key);
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`图片已生成，但下载失败：${detail}。保持相同配置和提示词重试将只下载原图，不会重新生图；若地址已过期，请先到 API 后台保存原图。`);
+    throw new Error(`图片已生成，但下载失败：${detail}。已清除本地保存的过期地址，重试将重新生图。`);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);

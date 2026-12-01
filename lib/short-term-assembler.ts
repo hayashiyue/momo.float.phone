@@ -1072,8 +1072,12 @@ export function prepareShortTermContext(
     const wbActivationContext = timeline.slice(-10).map(e => e.content).join("\n");
     const budget = memConfig.shortTermTokenBudget;
     const currentTag = getFeatureTag(appId);
-    const history = applyShortMemoryToChatHistory(characterId, options?.history ?? [], appId);
-    const currentHistoryKeys = new Set(history.map(message => `${message.sessionId}\u0000${message.id}`));
+    // 入口就截尾部窗口：applyShortMemoryToChatHistory 会全量克隆一遍 history，
+    // 12000 条老房间里这一次克隆本身就是重活，而短期记忆硬上限只有 400 条 / 20 条预算，
+    // 前 11600 条无论如何都进不来。截断后下面所有函数都不可能再碰到远古消息。
+    const history = applyShortMemoryToChatHistory(characterId, (options?.history ?? []).slice(-400), appId);
+    // 只需在最近窗口内去重：全量 map 拼接 12000 个字符串是纯浪费
+    const currentHistoryKeys = new Set(history.slice(-200).map(message => `${message.sessionId}\u0000${message.id}`));
     const characterName = loadCharacters().find(c => c.id === characterId)?.name ?? "角色";
     const wrapsCurrentHistory = appId === "chat" || appId === "group_chat" || appId === "story" || appId === "vn" || appId === "adventure";
     const skipDirectChatEntries = appId === "chat" && !options?.includeDirectChatEntries;
@@ -1193,7 +1197,7 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_chat", order: FEATURE_ORDER.chat, entries: offlineDirectChatEntries });
     }
 
-    const coReadingEntries = buildCoReadingBoundaryEntries(history, {
+    const coReadingEntries = buildCoReadingBoundaryEntries(history.slice(-200), {
         characterName,
         userName: options?.userName ?? "用户",
         timeAware,
@@ -1225,10 +1229,19 @@ export function prepareShortTermContext(
             pool.push({ kind: "entry", timestamp: e.timestamp, tokens: estimateTokens(e.content) + 4, entryId: key, sourceTag: r.tag });
         }
     }
-    for (let i = 0; i < history.length; i++) {
+    // 私改.md 第 7 条原版口径：从最新消息往前倒序累加 Token，达到预算且已收满 20 条
+    // 立即停止扫描。原实现从第 0 条正序全量入池，12000 条老房间每条都要跑
+    // estimateTokens + 全量 localeCompare 排序，卡顿秒数与房间总条数严格成正比。
+    let historyAccumTokens = 0;
+    const historyPoolItems: PoolItem[] = [];
+    for (let i = history.length - 1; i >= 0; i -= 1) {
         if (isPromptHiddenChatMessage(history[i], { includeNativeToolHistory: options?.includeNativeToolHistory })) continue;
-        pool.push({ kind: "history", timestamp: history[i].createdAt, tokens: estimateTokens(history[i].content) + 4, msgIdx: i });
+        const tokens = estimateTokens(history[i].content) + 4;
+        historyAccumTokens += tokens;
+        historyPoolItems.push({ kind: "history", timestamp: history[i].createdAt, tokens, msgIdx: i });
+        if (budget > 0 && historyAccumTokens > budget && historyPoolItems.length >= 20) break;
     }
+    pool.push(...historyPoolItems);
 
     pool.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
@@ -1325,8 +1338,10 @@ export function prepareGroupShortTermContext(
     unifiedRecentItems: UnifiedRecentItem[];
 } {
     const uniqueCharacterIds = [...new Set(characterIds)];
+    // 同单聊：入口先截尾部窗口，避免 applyShortMemoryToChatHistory 全量克隆
+    history = history.slice(-400);
     for (const characterId of uniqueCharacterIds) history = applyShortMemoryToChatHistory(characterId, history, "group_chat");
-    const currentHistoryKeys = new Set(history.map(message => `${message.sessionId}\u0000${message.id}`));
+    const currentHistoryKeys = new Set(history.slice(-200).map(message => `${message.sessionId}\u0000${message.id}`));
     const timelineByKey = new Map<string, NativeTimelineEntry>();
     const timeAware = resolvePromptTimeAware(options?.timeAware);
     const memConfig = loadMemoryConfig();
@@ -1356,7 +1371,7 @@ export function prepareGroupShortTermContext(
     const timeline = [...timelineByKey.values()].filter(entry => !isMemoryEntryDeleted(entry, deleted)).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     const activationPool = [
         ...timeline.map(entry => ({ timestamp: entry.timestamp, content: entry.content })),
-        ...history.filter(msg => msg.mediaType !== "tool_notice").map(msg => ({ timestamp: msg.createdAt, content: msg.content })),
+        ...history.slice(-200).filter(msg => msg.mediaType !== "tool_notice").map(msg => ({ timestamp: msg.createdAt, content: msg.content })),
     ].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     const wbActivationContext = activationPool.slice(-10).map(item => item.content).join("\n");
 
@@ -1474,15 +1489,17 @@ export function prepareGroupShortTermContext(
             });
         }
     }
-    for (let i = 0; i < history.length; i++) {
+    // 同单聊：倒序累加 Token、达预算且满 20 条即停，避免全量扫远古消息
+    let historyAccumTokens = 0;
+    const historyPoolItems: PoolItem[] = [];
+    for (let i = history.length - 1; i >= 0; i -= 1) {
         if (isPromptHiddenChatMessage(history[i], { includeNativeToolHistory: options?.includeNativeToolHistory })) continue;
-        pool.push({
-            kind: "history",
-            timestamp: history[i].createdAt,
-            tokens: estimateTokens(history[i].content) + 4,
-            msgIdx: i,
-        });
+        const tokens = estimateTokens(history[i].content) + 4;
+        historyAccumTokens += tokens;
+        historyPoolItems.push({ kind: "history", timestamp: history[i].createdAt, tokens, msgIdx: i });
+        if (budget > 0 && historyAccumTokens > budget && historyPoolItems.length >= 20) break;
     }
+    pool.push(...historyPoolItems);
 
     pool.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 

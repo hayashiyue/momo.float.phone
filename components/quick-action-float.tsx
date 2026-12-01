@@ -26,6 +26,7 @@ import {
 } from "@/lib/settings-storage";
 import type { ApiConfig, BindingConfig, BindingSlot, WorldBookConfig, ImageGenerationSettings } from "@/lib/settings-types";
 import { buildGroupedApiView, createApiGroup, loadApiGroups, sortApiConfigsByName, sortModelIds, type ApiGroup } from "@/lib/api-groups";
+import { useApiDrag } from "@/lib/use-api-drag";
 import { applyImageGenerationBinding, getActiveImageGenerationBindingId, getImageGenerationBindingOptions } from "@/lib/image-generation-binding";
 import { fetchImageGenerationModels, fetchNovelAiModels, filterLikelyImageModels, generateImageFromConfiguredApi } from "@/lib/image-generation-service";
 import { NOVELAI_COMMON_MODELS } from "@/lib/novelai-image-config";
@@ -272,6 +273,18 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         [apiConfigs, apiGroups],
     );
 
+    // 拖拽归组：松手落在哪个文件夹行就把该 API 移进去，落在「未分组」行则移出。
+    // 写库必须用 loadApiConfigs() 的原始顺序做骨架——本组件持有的是排序后的展示副本。
+    const { drag, onPointerDown, onPointerMove, onPointerUp } = useApiDrag({
+        onDrop: (configId, groupId) => {
+            const stored = loadApiConfigs();
+            const next = stored.map(api => api.id === configId ? { ...api, groupId: groupId || "" } : api);
+            saveApiConfigs(next);
+            setApiConfigs(sortApiConfigsByName(next));
+            setApiGroups(loadApiGroups());
+        },
+    });
+
     // 每次重新打开面板，折叠状态复位：默认全折叠，当前在用的 API 所在文件夹自动展开
     useEffect(() => {
         if (!open) return;
@@ -289,10 +302,14 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         <button
             type="button"
             key={api.id}
-            className="quick-action-option"
+            className="quick-action-option api-drag-source"
             data-selected={currentSlot.apiConfigId === api.id}
+            data-api-drop-group={api.groupId || ""}
             disabled={characterDisabled || modelBusy !== null}
             onClick={event => { updateApiConfig(api.id); event.currentTarget.closest("details")?.removeAttribute("open"); }}
+            onPointerDown={onPointerDown(api.id, api.name || api.defaultModel || api.provider || "API")}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
         >
             <span>{api.name || api.defaultModel || api.provider}</span>
             {currentSlot.apiConfigId === api.id ? <Check size={15} /> : null}
@@ -764,11 +781,22 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                                     </button>
                                 </span>
                             </div>
-                            <details>
-                                <summary className="quick-action-option" aria-label="选择文字 API 预设" style={{ cursor: "pointer", listStyle: "none" }}>
-                                    <span>{activeApiConfig?.name || activeApiConfig?.defaultModel || inheritApiLabel}</span>
-                                    <ChevronDown size={15} />
-                                </summary>
+                            {/* 有文件夹时直接展示文件夹行（与设置页一致：先点文件夹展开，再选里面的 API），
+                                不再套一层 <details> 下拉——否则会变成「下拉里同时混着文件夹和 API 选项」。
+                                完全没有文件夹时才退回原来的单层下拉。 */}
+                            {apiGroups.length === 0 ? (
+                                <details>
+                                    <summary className="quick-action-option" aria-label="选择文字 API 预设" style={{ cursor: "pointer", listStyle: "none" }}>
+                                        <span>{activeApiConfig?.name || activeApiConfig?.defaultModel || inheritApiLabel}</span>
+                                        <ChevronDown size={15} />
+                                    </summary>
+                                    <div className="quick-action-option-list">
+                                        {apiConfigs.length === 0 ? (
+                                            <div className="quick-action-empty">暂无 API 配置</div>
+                                        ) : apiConfigs.map(api => renderQuickApiOption(api))}
+                                    </div>
+                                </details>
+                            ) : (
                             <div className="quick-action-option-list">
                                 <button
                                     type="button"
@@ -780,52 +808,64 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                                     <span>{inheritApiLabel}</span>
                                     {!currentSlot.apiConfigId ? <Check size={15} /> : null}
                                 </button>
+                                {/* 「继承全局 / 未设置」必须常驻：建了文件夹之后，用户仍需要能把角色绑定
+                                        取消回继承状态。原先只在无文件夹的平铺分支渲染，建了文件夹就再也选不回去。 */}
+                                <button
+                                        type="button"
+                                        className="quick-action-option"
+                                        data-selected={!currentSlot.apiConfigId}
+                                        disabled={characterDisabled || modelBusy !== null}
+                                        onClick={() => updateApiConfig(undefined)}
+                                    >
+                                        <span>{inheritApiLabel}</span>
+                                        {!currentSlot.apiConfigId ? <Check size={15} /> : null}
+                                    </button>
                                 {apiConfigs.length === 0 ? (
                                     <div className="quick-action-empty">暂无 API 配置</div>
-                                ) : apiGroups.length === 0 ? (
-                                    // 没有任何文件夹时保持原来的一整条平铺列表，行为与改前一致
-                                    apiConfigs.map(api => renderQuickApiOption(api))
                                 ) : (
-                                    groupedApiView.groups.map(({ group, configs: groupConfigs }) => {
-                                        const override = groupCollapsedOverride[group.id];
-                                        const collapsed = typeof override === "boolean"
-                                            ? override
-                                            : !groupConfigs.some(api => api.id === currentSlot.apiConfigId);
-                                        const selectedInside = groupConfigs.some(api => api.id === currentSlot.apiConfigId);
-                                        return (
-                                            <div className="quick-action-group" key={group.id}>
-                                                <button
-                                                    type="button"
-                                                    className="quick-action-folder"
-                                                    data-selected={selectedInside}
-                                                    disabled={characterDisabled || modelBusy !== null}
-                                                    onClick={() => setGroupCollapsedOverride(prev => ({ ...prev, [group.id]: !collapsed }))}
-                                                >
-                                                    {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                                                    <Folder size={15} />
-                                                    <span>{group.name}</span>
-                                                    <span className="quick-action-folder-count">{groupConfigs.length}</span>
-                                                    {selectedInside ? <Check size={14} /> : null}
-                                                </button>
-                                                {collapsed ? null : groupConfigs.length === 0 ? (
-                                                    <div className="quick-action-empty">文件夹还是空的</div>
-                                                ) : (
-                                                    <div className="quick-action-sublist">
-                                                        {groupConfigs.map(api => renderQuickApiOption(api))}
-                                                    </div>
-                                                )}
-                                            </div>
-                                        );
-                                    })
+                                    // 空文件夹在角色/全局选择时没有意义，会变成一排点不动的孤立行；
+                                    // 但刚在面板里新建的文件夹要立刻可见，否则点了「+」像没反应。
+                                    groupedApiView.groups
+                                        .filter(({ group: g, configs: groupConfigs }) => groupConfigs.length > 0 || groupCollapsedOverride[g.id] === false)
+                                        .map(({ group, configs: groupConfigs }) => {
+                                            const override = groupCollapsedOverride[group.id];
+                                            const collapsed = typeof override === "boolean"
+                                                ? override
+                                                : !groupConfigs.some(api => api.id === currentSlot.apiConfigId);
+                                            const selectedInside = groupConfigs.some(api => api.id === currentSlot.apiConfigId);
+                                            return (
+                                                <div className="quick-action-group" key={group.id}>
+                                                    <button
+                                                        type="button"
+                                                        className="quick-action-folder"
+                                                        data-selected={selectedInside}
+                                                        data-api-drop-group={group.id}
+                                                        disabled={characterDisabled || modelBusy !== null}
+                                                        onClick={() => setGroupCollapsedOverride(prev => ({ ...prev, [group.id]: !collapsed }))}
+                                                    >
+                                                        {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                                                        <Folder size={15} />
+                                                        <span>{group.name}</span>
+                                                        <span className="quick-action-folder-count">{groupConfigs.length}</span>
+                                                        {selectedInside ? <Check size={14} /> : null}
+                                                    </button>
+                                                    {collapsed ? null : (
+                                                        <div className="quick-action-sublist">
+                                                            {groupConfigs.map(api => renderQuickApiOption(api))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })
                                 )}
-                                {apiGroups.length > 0 && groupedApiView.ungrouped.length > 0 ? (
+                                {groupedApiView.ungrouped.length > 0 ? (
                                     <div className="quick-action-group">
-                                        <div className="quick-action-ungrouped">未分组</div>
+                                        <div className="quick-action-ungrouped" data-api-drop-group="">未分组</div>
                                         {groupedApiView.ungrouped.map(api => renderQuickApiOption(api))}
                                     </div>
                                 ) : null}
                             </div>
-                            </details>
+                            )}
                             <div className="quick-action-model-tools" data-disabled={!activeApiConfig ? "" : undefined}>
                                 <label className="quick-action-model-select">
                                     <span>模型</span>
@@ -967,6 +1007,16 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
                     </div>
                 </div>
             ) : null}
+
+            {drag && (
+                <div
+                    className="api-drag-ghost"
+                    data-over-target={drag.targetGroupId !== null ? "true" : undefined}
+                    style={{ left: drag.x, top: drag.y }}
+                >
+                    <div className="api-drag-ghost-card">{drag.label}</div>
+                </div>
+            )}
         </div>
     );
 }

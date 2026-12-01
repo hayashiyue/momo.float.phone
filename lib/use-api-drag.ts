@@ -14,6 +14,8 @@ export type ApiDragState = {
     x: number;
     y: number;
     label: string;
+    /** 指针当前下方的文件夹 id；null = 不在任何放置区上 */
+    targetGroupId: string | null;
 } | null;
 
 export type UseApiDragOptions = {
@@ -27,6 +29,19 @@ function findDropGroupId(target: EventTarget | null): string | undefined | null 
     if (!zone) return null;
     const id = zone.getAttribute("data-api-drop-group");
     return id === "" ? undefined : id;
+}
+
+/** 指针坐标 → 最近的放置区元素（幽灵浮层 pointer-events:none，不会遮挡命中） */
+function resolveDropZone(x: number, y: number): HTMLElement | null {
+    if (typeof document === "undefined") return null;
+    const element = document.elementFromPoint(x, y) as HTMLElement | null;
+    return element?.closest("[data-api-drop-group]") as HTMLElement | null;
+}
+
+function clearDropHighlights(): void {
+    if (typeof document === "undefined") return;
+    document.querySelectorAll<HTMLElement>("[data-api-drop-group].is-drop-target")
+        .forEach(element => element.classList.remove("is-drop-target"));
 }
 
 export function useApiDrag({ onDrop }: UseApiDragOptions) {
@@ -59,7 +74,9 @@ export function useApiDrag({ onDrop }: UseApiDragOptions) {
                 x: point.x,
                 y: point.y,
                 label,
+                targetGroupId: null,
             });
+            document.body.classList.add("api-drag-active");
         }, LONG_PRESS_MS);
     }, [clearTimer]);
 
@@ -74,11 +91,20 @@ export function useApiDrag({ onDrop }: UseApiDragOptions) {
                 clearTimer();
                 activeId.current = null;
                 startPoint.current = null;
+                document.body.classList.remove("api-drag-active");
+                clearDropHighlights();
                 return;
             }
         }
         if (!drag) return;
-        setDrag(prev => (prev ? { ...prev, x: event.clientX, y: event.clientY } : prev));
+        // 拖拽经过时实时高亮当前指针下方的文件夹行（合并包原版的 .is-drop-target），
+        // 否则用户完全看不出正在拖、会进哪个文件夹。
+        const zone = resolveDropZone(event.clientX, event.clientY);
+        document.querySelectorAll<HTMLElement>("[data-api-drop-group]").forEach(element => {
+            element.classList.toggle("is-drop-target", element === zone);
+        });
+        const targetGroupId = zone ? (zone.getAttribute("data-api-drop-group") ?? "") : null;
+        setDrag(prev => (prev ? { ...prev, x: event.clientX, y: event.clientY, targetGroupId } : prev));
     }, [clearTimer, drag]);
 
     const onPointerUp = useCallback((event: React.PointerEvent) => {
@@ -101,6 +127,8 @@ export function useApiDrag({ onDrop }: UseApiDragOptions) {
         activeId.current = null;
         startPoint.current = null;
         setDrag(null);
+        clearDropHighlights();
+        document.body.classList.remove("api-drag-active");
         if (id && groupId !== null) onDropRef.current(id, groupId);
     }, [clearTimer, drag]);
 

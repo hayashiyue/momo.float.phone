@@ -88,6 +88,24 @@
 }
 
 /* 长按拖拽时的幽灵浮层：跟手移动，纯 transform */
+/* 拖拽经过时高亮放置区（设置页文件夹块 / 快捷菜单文件夹行 / 未分组区） */
+[data-api-drop-group].is-drop-target {
+    outline: 2px dashed #139085;
+    outline-offset: 1px;
+    background: rgba(126, 232, 205, 0.28) !important;
+}
+
+body.api-drag-active {
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: grabbing;
+}
+
+.api-drag-source {
+    cursor: grab;
+    -webkit-touch-callout: none;
+}
+
 .api-drag-ghost {
   position: fixed;
   z-index: 10000;
@@ -95,6 +113,17 @@
   transform: translate(-50%, -50%) scale(1.04);
   opacity: 0.92;
   filter: drop-shadow(0 8px 20px rgba(0, 0, 0, 0.22));
+}
+
+/* 指针落在放置区上时幽灵卡片变绿，和文件夹行的高亮呼应 */
+.api-drag-ghost[data-over-target="true"] {
+  opacity: 1;
+}
+
+.api-drag-ghost[data-over-target="true"] .api-drag-ghost-card {
+  background: rgba(126, 232, 205, 0.96);
+  border-color: #139085;
+  color: #0b5f59;
 }
 
 .api-drag-ghost-card {

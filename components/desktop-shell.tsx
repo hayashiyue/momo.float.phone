@@ -1355,6 +1355,12 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const activeIconSkins = useMemo(() => resolveActiveIconSkins(draftTheme), [draftTheme]);
   const themeAssetKey = useMemo(() => collectThemeAssetIds(draftTheme).sort().join("|"), [draftTheme]);
   const wallpaperDataUrl = draftTheme.wallpaperAssetId ? themeAssets[draftTheme.wallpaperAssetId] ?? null : null;
+  // 后台恢复时 themeAssets 可能被 iOS 回收后重载，中间有一小段 dataUrl 为 null 的空窗。
+  // 此时若直接落纯白底色，用户就会看到桌面「白一下」。用 ref 记住最后一次有效壁纸，
+  // 空窗期继续用旧值，真正换壁纸时（新 id 且已拿到图）才更新。
+  const lastWallpaperDataUrlRef = useRef<string | null>(null);
+  if (wallpaperDataUrl) lastWallpaperDataUrlRef.current = wallpaperDataUrl;
+  const effectiveWallpaperDataUrl = wallpaperDataUrl ?? lastWallpaperDataUrlRef.current;
   const fontDataUrl = draftTheme.fontAssetId ? themeAssets[draftTheme.fontAssetId] ?? null : null;
   const dockSkinUrl = draftTheme.dockSkinAssetId ? themeAssets[draftTheme.dockSkinAssetId] ?? null : null;
   const resolvedOutlineWidth = toCssPx(draftTheme.cssOverrides["--desktop-outline-width"], "1.5px");
@@ -1451,13 +1457,13 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     return {} as CSSProperties;
   }, []);
   const wallpaperStyle = useMemo<CSSProperties>(() => {
-    if (!wallpaperDataUrl) {
+    if (!effectiveWallpaperDataUrl) {
       return { backgroundColor: "#ffffff" };
     }
     const whiteMaskAlpha = Number((1 - draftTheme.wallpaperOpacity).toFixed(3));
     return {
       backgroundColor: "#ffffff",
-      backgroundImage: `linear-gradient(rgba(255, 255, 255, ${whiteMaskAlpha}), rgba(255, 255, 255, ${whiteMaskAlpha})), url("${wallpaperDataUrl}")`,
+      backgroundImage: `linear-gradient(rgba(255, 255, 255, ${whiteMaskAlpha}), rgba(255, 255, 255, ${whiteMaskAlpha})), url("${effectiveWallpaperDataUrl}")`,
       opacity: 1,
       filter: draftTheme.wallpaperBlur ? `blur(${draftTheme.wallpaperBlur}px)` : undefined,
       // blur 会向元素边界外采样、边界外无像素 → 边缘晕开变透。把壁纸层向四周外扩
@@ -1473,7 +1479,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     draftTheme.wallpaperScale,
     draftTheme.wallpaperX,
     draftTheme.wallpaperY,
-    wallpaperDataUrl
+    effectiveWallpaperDataUrl
   ]);
   useEffect(() => {
     hydrateKvDb().then(() => {

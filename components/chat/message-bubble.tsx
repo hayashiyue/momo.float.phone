@@ -1485,6 +1485,8 @@ function ImageBubble({
                     <img
                         src={resolvedUrl}
                         alt={label}
+                        loading="lazy"
+                        decoding="async"
                         className="chat-photo-card-image block max-w-[240px] max-h-[320px] w-auto h-auto"
                     />
                 </div>
@@ -1999,7 +2001,7 @@ export function MediaImageWithPreview({
                 <div className="chat-media-file-card chat-media-file-image min-h-[140px] min-w-[140px] flex flex-col justify-center items-center overflow-hidden" onClick={(e) => { e.stopPropagation(); setPreview(true); }}>
                     {title && <div className="chat-media-file-title">{title}</div>}
                     {displayUrl ? (
-                        <img src={displayUrl} alt={title} className="block max-w-[240px] max-h-[320px] w-auto h-auto object-cover" style={{ cursor: "pointer", minHeight: "100px" }} onError={onError} />
+                        <img src={displayUrl} alt={title} loading="lazy" decoding="async" className="block max-w-[240px] max-h-[320px] w-auto h-auto object-cover" style={{ cursor: "pointer", minHeight: "100px" }} onError={onError} />
                     ) : (
                         <div className="w-[140px] h-[140px] flex items-center justify-center ts-12 text-[var(--c-icon)]">图片加载中...</div>
                     )}

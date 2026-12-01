@@ -16,7 +16,7 @@ import {
   normalizeNovelAiSteps,
 } from "@/lib/novelai-image-config";
 
-export const maxDuration = 120;
+export const maxDuration = 60;
 
 type ImageGenerationRequest = {
   provider?: "openai" | "novelai";
@@ -187,7 +187,7 @@ async function runNovelAiGeneration(input: ImageGenerationRequest): Promise<{ st
     });
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120_000);
+    const timeout = setTimeout(() => controller.abort(), 54_000);
     let res: Response;
     try {
       res = await externalFetch(url, { method: "POST", headers, body, signal: controller.signal });
@@ -275,7 +275,7 @@ async function runImageGeneration(input: ImageGenerationRequest, returnImageUrl:
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120_000);
+    const timeout = setTimeout(() => controller.abort(), 54_000);
     let res: Response;
     try {
       res = await externalFetch(url, { method: "POST", headers, body, signal: controller.signal });

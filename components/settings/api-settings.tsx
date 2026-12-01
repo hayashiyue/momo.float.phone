@@ -131,28 +131,16 @@ export function ApiSettings() {
 
     useEffect(() => {
         setSubpageRightAction("api",
-            <div className="flex items-center gap-2">
-                <button
-                    onClick={handleToggleSortMode}
-                    title={sortMode === "name"
-                        ? "当前：按名称排序（中文 → 特殊符号 → 英文，组内数字按数值升序）。点击切换为按时间（保持存储顺序）"
-                        : "当前：按时间排序（保持存储顺序，configs[0] 仍为默认取值）。点击切换为按名称"}
-                    className="api-sort-btn inline-flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-[20px] bg-black/5 px-3 text-xs font-bold text-black shadow-sm transition-all hover:bg-black/10 active:scale-95 focus:outline-none"
-                >
-                    <ArrowUpDown size={15} strokeWidth={1.8} />
-                    <span>{sortMode === "name" ? "按名称" : "按时间"}</span>
-                </button>
-                <button
-                    onClick={addConfig}
-                    className="inline-flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-[20px] bg-black px-4 text-xs font-bold text-white shadow-sm transition-all hover:bg-gray-800 hover:shadow-md active:scale-95 focus:outline-none"
-                >
-                    <Plus size={15} strokeWidth={1.8} />
-                    <span>新增API方案</span>
-                </button>
-            </div>
+            <button
+                onClick={addConfig}
+                className="inline-flex h-10 items-center justify-center gap-1.5 whitespace-nowrap rounded-[20px] bg-black px-4 text-xs font-bold text-white shadow-sm transition-all hover:bg-gray-800 hover:shadow-md active:scale-95 focus:outline-none"
+            >
+                <Plus size={15} strokeWidth={1.8} />
+                <span>新增API方案</span>
+            </button>
         );
         return () => setSubpageRightAction("api", null);
-    }, [addConfig, setSubpageRightAction, sortMode]);
+    }, [addConfig, setSubpageRightAction]);
 
     const updateConfig = (id: string, updates: Partial<ApiConfig>) => {
         persist(configs.map(c => c.id === id ? { ...c, ...updates } : c));
@@ -347,7 +335,17 @@ export function ApiSettings() {
                 </div>
             ) : (
                 <div className="flex flex-col gap-3">
-                    <div className="flex justify-end">
+                    <div className="flex justify-end gap-2">
+                        <button
+                            onClick={handleToggleSortMode}
+                            title={sortMode === "name"
+                                ? "当前：按名称排序（中文 → 特殊符号 → 英文，组内数字按数值升序）。点击切换为按时间（保持存储顺序）"
+                                : "当前：按时间排序（保持存储顺序，configs[0] 仍为默认取值）。点击切换为按名称"}
+                            className="api-sort-btn inline-flex h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-[18px] bg-black/5 px-3 text-xs font-bold text-black transition-all hover:bg-black/10 active:scale-95"
+                        >
+                            <ArrowUpDown size={14} strokeWidth={1.8} />
+                            <span>{sortMode === "name" ? "按名称" : "按时间"}</span>
+                        </button>
                         <button
                             onClick={handleCreateGroup}
                             className="api-sort-btn inline-flex h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-[18px] bg-black/5 px-3 text-xs font-bold text-black transition-all hover:bg-black/10 active:scale-95"
@@ -708,7 +706,11 @@ export function ApiSettings() {
             )}
 
             {drag && (
-                <div className="api-drag-ghost" style={{ left: drag.x, top: drag.y }}>
+                <div
+                    className="api-drag-ghost"
+                    data-over-target={drag.targetGroupId !== null ? "true" : undefined}
+                    style={{ left: drag.x, top: drag.y }}
+                >
                     <div className="api-drag-ghost-card">{drag.label}</div>
                 </div>
             )}

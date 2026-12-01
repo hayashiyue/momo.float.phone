@@ -635,6 +635,63 @@
   to { opacity: 1; }
 }
 
+/* 消息导航条：固定在右侧留白带中部。平时不出现——轻点一下消息区就直接亮出
+   这一竖排按钮（最顶 / 上一条 / 序号 / 下一条 / 最底 / 提交卡片），
+   再点消息区收起，或停手 3.5 秒自动淡出。 */
+.qa-nav-ball {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 5px 3px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 3px 14px rgba(24, 58, 74, 0.12);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s ease;
+}
+.qa-nav-ball.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* 条内的序号：夹在上下箭头之间，一眼知道自己在第几条 */
+.qa-nav-ball-count {
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 0;
+  color: var(--qa-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.qa-nav-ball-btn {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--qa-text-secondary);
+  cursor: pointer;
+  padding: 0;
+}
+.qa-nav-ball-btn:active:not(:disabled) {
+  background: var(--qa-accent-subtle);
+  color: var(--qa-accent);
+}
+.qa-nav-ball-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
 .qa-composer {
   position: relative;
   pointer-events: auto;
