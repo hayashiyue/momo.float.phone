@@ -9,7 +9,7 @@ import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import type { LlmRequestPayload } from "./chat-plugin-types";
 import type { Character } from "./character-types";
-import { recordPerfTrace } from "./perf-trace";
+import { recordPerfTrace, createPerfTraceId } from "./perf-trace";
 import {
     ChatSession,
     ChatMessage,
@@ -220,13 +220,41 @@ async function fetchRemoteImageBlob(url: string): Promise<Blob | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8_000);
     try {
-        const response = await fetch(url, { signal: controller.signal });
+        // 图床（imgdb.cn 等）常按 Referer 做防盗链，浏览器默认会带上当前站点地址，
+        // 直接 403。no-referrer + omit 能让绝大多数图床在浏览器端一次就拉到，
+        // 不必每次都落到服务端兜底。
+        const response = await fetch(url, { signal: controller.signal, referrerPolicy: "no-referrer", credentials: "omit" });
+        if (response.ok) {
+            const blob = await response.blob();
+            if (blob.type.startsWith("image/") || blob.type === "application/octet-stream") return blob;
+        }
+    } catch {
+        // 浏览器直连失败（图床 CORS、防盗链、网络限制）→ 走服务端兜底
+    } finally {
+        clearTimeout(timer);
+    }
+
+    // 服务端兜底：/api/image-generation/download 在 Node 侧拉图，没有浏览器 CORS 限制。
+    // 图床（如 pic1.imgdb.cn）常带防盗链或拒绝跨域，浏览器 fetch 必失败；
+    // 不兜底就只能把裸 https 链接塞给 API，Gemini / Claude 会直接 400。
+    // 服务端兜底要比浏览器直连给更多时间：/api/image-generation/download 在 Node 侧
+    // 要走 DNS 解析、最多 4 次重定向、下载上限 50MB，自身超时 45 秒。8 秒经常不够。
+    const fallback = new AbortController();
+    const fallbackTimer = setTimeout(() => fallback.abort(), 20_000);
+    try {
+        const response = await fetch("/api/image-generation/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+            signal: fallback.signal,
+        });
         if (!response.ok) return null;
-        return await response.blob();
+        const blob = await response.blob();
+        return blob.size > 0 ? blob : null;
     } catch {
         return null;
     } finally {
-        clearTimeout(timer);
+        clearTimeout(fallbackTimer);
     }
 }
 
@@ -330,6 +358,18 @@ async function resolveVisionImageRefForApi(imageRef: string): Promise<VisionImag
         if (!blob) return { drop: true };
         const staticDataUrl = await rasterizeImageBlobToJpegDataUrl(blob);
         return staticDataUrl ? { url: staticDataUrl } : { drop: true };
+    }
+
+    // 外链图片（http/https）必须转成 data: URL 再交给模型。
+    // 原实现在这里直接 return { url: imageRef }，把裸链接原样丢给 API：
+    // Gemini / Claude 不认任意 http(s) 地址，会整条消息报 400
+    // 「unsupported image url ... cannot fetch arbitrary http(s) URLs」，
+    // 一张图床图就能让整轮对话发不出去。这里改为下载 + 压缩，失败则丢弃该图。
+    if (/^https?:\/\//i.test(imageRef)) {
+        const blob = await fetchRemoteImageBlob(imageRef);
+        if (!blob) return { drop: true };
+        const compressed = await readCompressedImageDataUrl(blob);
+        return compressed.startsWith("data:image/") ? { url: compressed } : { drop: true };
     }
 
     return { url: imageRef };
@@ -613,8 +653,14 @@ export function publishDebugPromptSnapshot(params: {
     options?: DebugPromptRequestOptions;
     requestKind: "completion" | "native-tools" | "native-tools-stream";
     tools?: LlmToolDefinition[];
+    /** 显式预览才深拷贝整份请求快照；普通生成在未开启提示词查看器时只留轻量壳 */
+    force?: boolean;
 }): DebugPromptSnapshot {
-    const { request, config, preset, meta, options, requestKind, tools } = params;
+    const { request, config, preset, meta, options, requestKind, tools, force } = params;
+    // 私改.md 第 7 条：未开启 promptViewerEnabled 且非显式预览时，不深拷贝整份请求快照。
+    // 大房间里一次生成提示词可达 66k tok，每轮工具调用都深拷贝一份并永久钉在
+    // debug-store，连续两次生成就是两份巨型对象叠加，直接顶穿 iOS Jetsam 红线。
+    const viewerEnabled = force === true || loadChatAppSettings().promptViewerEnabled === true;
     const snapshot: DebugPromptSnapshot = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         timestamp: new Date().toISOString(),
@@ -627,10 +673,12 @@ export function publishDebugPromptSnapshot(params: {
         sessionId: options?.debugSessionId,
         characterName: meta?.characterName,
         presetName: preset?.name || "默认预设",
-        messages: debugMessagesFromRequest(request),
-        tools: tools?.map(tool => ({ name: tool.name, description: tool.description })),
+        // 未开启提示词查看器时不做深拷贝：messages 留空数组，只保留元信息，
+        // 供调用方继续读取 id/timestamp/model 等字段，不影响任何业务逻辑。
+        messages: viewerEnabled ? debugMessagesFromRequest(request) : [],
+        tools: viewerEnabled ? tools?.map(tool => ({ name: tool.name, description: tool.description })) : undefined,
     };
-    if (typeof window !== "undefined") setDebugPromptSnapshot(snapshot);
+    if (typeof window !== "undefined" && viewerEnabled) setDebugPromptSnapshot(snapshot);
     return snapshot;
 }
 
@@ -1044,12 +1092,15 @@ export async function sendLLMRequest(
     const requestMessages = toLlmRequestMessages(afterPlugins.messages);
     const request = buildProviderRequest(config, effectivePreset, requestMessages);
     publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion" });
-    const requestBodyJson = JSON.stringify(request.body);
-    const requestBodySize = requestBodyJson.length;
-    const requestTokenEstimate = Math.ceil(requestBodySize / 3);
     const messageSizes = request.messagesForLog.map((message) => (
         typeof message.content === "string" ? message.content.length : JSON.stringify(message.content).length
     ));
+    // 私改.md 第 7 条：用轻量字符累加替代 JSON.stringify(request.body)。
+    // 原实现为了一句 console.log 在 fetch 之前先全量序列化一遍请求体，那个几百 KB
+    // 的字符串在整个 25 秒等待期里一直钉在 sendLLMRequest 的栈帧闭包上，GC 收不走。
+    // 序列化只由 fetchLlmPayload 做唯一一次（那里序列化完立即 payload.body = {} 解绑）。
+    const requestBodySize = messageSizes.reduce((sum, size) => sum + size, 0);
+    const requestTokenEstimate = Math.ceil(requestBodySize / 3);
     const largestMessage = messageSizes.reduce(
         (largest, size, index) => (size > largest.size ? { index, size, role: request.messagesForLog[index]?.role ?? "" } : largest),
         { index: -1, size: 0, role: "" },
@@ -2743,6 +2794,8 @@ type ReplyBailoutRef = {
     shortcutHandles: ShortcutContinuationHandle[];
     shortcutCompleted: boolean;
     shortcutCancelled: boolean;
+    /** 摘掉前台挂的一次性空壳 visibilitychange 监听（红线 11） */
+    cancelPending?: () => void;
 };
 
 async function registerShortcutContinuation(
@@ -2813,6 +2866,10 @@ export async function generateChatCompletion(
         if (snapshot) {
             try {
                 recordPerfTrace({
+                    // 用同一个 id 原地更新那条 pending 记录，不新增第二条
+                    id: snapshot.traceId,
+                    channel: "chat",
+                    pending: false,
                     at: snapshot.at,
                     source: session.isGroup ? "群聊" : `单聊·${session.alias?.trim() || session.contactId}`,
                     roomCount: snapshot.roomCount,
@@ -2833,6 +2890,9 @@ export async function generateChatCompletion(
         throw err;
     } finally {
         bailoutRef.closed = true;
+        // 红线 11：前台正常完成时立刻摘掉一次性空壳监听，闭包当场释放。
+        bailoutRef.cancelPending?.();
+        bailoutRef.cancelPending = undefined;
         bailoutRef.current?.settle();
         for (const handle of bailoutRef.shortcutHandles) {
             if (bailoutRef.shortcutCompleted || bailoutRef.shortcutCancelled) handle.settle();
@@ -2857,6 +2917,8 @@ let lastCorePerf: {
     } | undefined;
     at: number;
     roomCount: number;
+    /** 与 recordOnce 用同一个 id：外层 catch 原地更新那条 pending 记录，不新增 */
+    traceId: string;
 } | null = null;
 
 async function generateChatCompletionCore(
@@ -2869,19 +2931,52 @@ async function generateChatCompletionCore(
     const built = await buildChatPromptMessages(session, history, options);
     // 暂存本次的 perf，供外层 catch 在报错/中断时补记一条（否则失败那次完全没有记录，
     // 而「卡死之后用户点了停止」恰恰是最需要诊断的场景）。
-    lastCorePerf = { perf: built.perf, at: Date.now(), roomCount: built.perf?.roomCount ?? history.length };
+    const perfTraceId = createPerfTraceId("chat");
+    lastCorePerf = { perf: built.perf, at: Date.now(), roomCount: built.perf?.roomCount ?? history.length, traceId: perfTraceId };
     const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled, coverRequest } = built;
     // API 网络段起点：必须取在本地组装「之后」，否则会把组装耗时也算进 API 等待里，
     // 让「本地卡」与「服务器慢」混成一个数字，打点就失去了分辨力。
     const perfApiStart = typeof performance !== "undefined" ? performance.now() : 0;
     const perf = built.perf;
+    // 本地组装一完成、请求还没发出，就先把这条记录同步落盘（pending: true）。
+    // 若随后进程被 iOS 杀掉，重开小手机点开耗时诊断能看到「请求中（若停在此态说明期间闪退）」，
+    // 那条记录带着完整的本地四段耗时与规模账单——这正是闪退时最需要的案发现场。
+    try {
+        recordPerfTrace({
+            id: perfTraceId,
+            channel: "chat",
+            pending: true,
+            at: Date.now(),
+            source: session.isGroup ? "群聊" : `单聊·${character.name}`,
+            roomCount: perf?.roomCount ?? history.length,
+            segments: perf?.segments ?? { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 },
+            localMs: perf?.localMs ?? 0,
+            apiMs: null,
+            aborted: false,
+            roomName: perf?.roomName,
+            pickedCount: perf?.pickedCount,
+            promptMessageCount: perf?.promptMessageCount,
+            presetName: perf?.presetName,
+            presetChars: perf?.presetChars,
+            worldBooks: perf?.worldBooks,
+            chars: perf?.chars,
+        });
+    } catch { /* 打点失败不影响生成 */ }
     // 一次生成只记一条完整记录：本地四段 + API 耗时 + 规模账单合并在一起，
     // 避免拆成两条把 20 条额度占满、也要避免看不到完整的「案发现场」。
+    // 防重入：文本分支的首轮请求后（round === 0）与工具循环收官各调一次，
+    // 原实现会记两条重复记录，20 个槽位实际只能装 10 次生成。
+    let recorded = false;
     const recordOnce = (aborted: boolean, apiMs: number | null) => {
+        if (recorded) return;
+        recorded = true;
         // 先清快照：记过一次后，外层 catch 就不该再拿同一份数据补记第二条。
         lastCorePerf = null;
         try {
             recordPerfTrace({
+                id: perfTraceId,
+                channel: "chat",
+                pending: false,
                 at: Date.now(),
                 source: session.isGroup ? "群聊" : `单聊·${character.name}`,
                 roomCount: perf?.roomCount ?? history.length,
@@ -2907,12 +3002,19 @@ async function generateChatCompletionCore(
         // 云端兜底可能在另一台机器上生成并经真实微信发送。把本轮最后一条
         // 用户输入/系统指令作为因果锚点带过去，避免回复拉回本地后因手机与
         // 云服务器存在亚秒级时钟偏差，被按 createdAt 重排到触发消息前面。
-        const replyAfterMessage = [...history].reverse().find(message =>
-            message.sessionId === session.id
-            && (message.role === "user" || message.mediaType === "system_instruction")
-            && Boolean(message.id)
-            && Boolean(message.createdAt),
-        );
+        // 从尾部倒序 for + break：原实现 [...history].reverse().find() 会先整份拷贝
+        // 13817 条数组再翻转，只为了取最后一条符合条件的消息。
+        let replyAfterMessage: ChatMessage | undefined;
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+            const message = history[i];
+            if (message.sessionId === session.id
+                && (message.role === "user" || message.mediaType === "system_instruction")
+                && message.id
+                && message.createdAt) {
+                replyAfterMessage = message;
+                break;
+            }
+        }
         // 消息数组必须同步定格：下面的工具循环会往 llmMessages 里 splice 中间轮次，
         // 等动态 import 的微任务跑到时数组早就不是这一轮的原样了。组装请求本身
         // 留在微任务里，别把这条热路径上的回复往后拖。
@@ -2925,25 +3027,56 @@ async function generateChatCompletionCore(
         // 静默丢掉离线回复——为了第二轮续跑赔掉第一轮，不划算。冷场重连与定时
         // 唤醒是低频任务，那两条照常挂续跑。
         const localPrompt = coverRequest && coverRequestPrompt(coverRequest);
+        // 红线 11：前台零克隆、零 buildProviderRequest。这里只做两件轻活——
+        // 浅拷贝一份消息数组引用（filter 只复制引用，不深拷贝消息对象）、
+        // 注入快捷动作目录（push 一两条 system 消息）。
+        // 真正的 toLlmRequestMessages + buildProviderRequest 全部推迟到切后台那一刻。
         const bailoutMessages = llmMessages.filter(message => message.content !== localPrompt);
         // 这条路径不挂续跑（见上），所以也不能向角色承诺第二轮
         maybeAppendShortcutCapability(bailoutMessages, { continuationAvailable: false });
-        void import("./push-bailout-client").then(async mod => {
-            const handle = await mod.armReplyBailout({
-                sessionId: session.id,
-                characterName: character.name,
-                userName: userIdentity?.name,
-                regexes,
-                request: buildProviderRequest(config, preset, toLlmRequestMessages(bailoutMessages)),
-                replyAfter: replyAfterMessage
-                    ? { localMessageId: replyAfterMessage.id, createdAt: replyAfterMessage.createdAt }
-                    : undefined,
-                signal: options?.signal,
-            });
-            if (!handle) return;
-            if (bailoutRef.closed || bailoutRef.superseded) handle.settle();
-            else bailoutRef.current = handle;
-        }).catch(() => undefined);
+
+        const buildAndArmBailout = () => {
+            void import("./push-bailout-client").then(async mod => {
+                if (bailoutRef.closed || bailoutRef.superseded) return;
+                const handle = await mod.armReplyBailout({
+                    sessionId: session.id,
+                    characterName: character.name,
+                    userName: userIdentity?.name,
+                    regexes,
+                    request: buildProviderRequest(config, preset, toLlmRequestMessages(bailoutMessages)),
+                    replyAfter: replyAfterMessage
+                        ? { localMessageId: replyAfterMessage.id, createdAt: replyAfterMessage.createdAt }
+                        : undefined,
+                    signal: options?.signal,
+                });
+                if (!handle) return;
+                if (bailoutRef.closed || bailoutRef.superseded) handle.settle();
+                else bailoutRef.current = handle;
+            }).catch(() => undefined);
+        };
+
+        // 一次性空壳 visibilitychange 监听：进入生成就挂上，前台什么都不做；
+        // 只有页面真的切到后台那一瞬间才组装请求并上传，完成后由外层 finally 里的
+        // cancelPending 立刻摘掉监听，闭包当场释放。绝不 setInterval 巡检、绝不死等固定秒数。
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            // 进到这段时页面本来就在后台（后台唤醒后执行）：没有「切后台」这个时机可等，
+            // 直接走一次性挂单。iOS 对后台页面的定时器会节流甚至冻结，再等反而永远发不出去。
+            buildAndArmBailout();
+        } else if (typeof document !== "undefined") {
+            const onHide = () => {
+                if (document.visibilityState !== "hidden") return;
+                cleanupBailoutListener();
+                buildAndArmBailout();
+            };
+            const cleanupBailoutListener = () => {
+                document.removeEventListener("visibilitychange", onHide);
+                if (bailoutRef.cancelPending === cleanupBailoutListener) {
+                    bailoutRef.cancelPending = undefined;
+                }
+            };
+            document.addEventListener("visibilitychange", onHide);
+            bailoutRef.cancelPending = cleanupBailoutListener;
+        }
     }
 
     if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
@@ -3436,6 +3569,9 @@ export async function previewPromptRequestSnapshot(
             },
             requestKind: "native-tools",
             tools: nativeBundle.definitions,
+            // 用户主动点开「预览提示词」：必须强制深拷贝，否则未开启提示词查看器时
+            // messages 会被留空，预览界面一片空白。
+            force: true,
         });
     }
 
@@ -3451,5 +3587,7 @@ export async function previewPromptRequestSnapshot(
             debugSessionId: session.id,
         },
         requestKind: "completion",
+        // 同上：主动预览必须强制深拷贝
+        force: true,
     });
 }

@@ -1988,6 +1988,35 @@
 }
 .qa-file-card-btn:active { opacity: 0.7; }
 .qa-file-card-error { width: 100%; font-size: 11px; color: var(--c-danger, #d33); }
+
+/* ── 耗时诊断：分桶切换标签 ── */
+.qa-perf-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 3px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--qa-text-primary) 6%, transparent);
+}
+.qa-perf-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 7px 0;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--qa-text-secondary);
+  font-size: calc(12.5px * var(--app-text-scale, 1));
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.qa-perf-tab.is-active {
+  background: var(--c-card, #fff);
+  color: var(--qa-text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
 .qa-file-card-ready {
   width: 100%;
   border: 0;
@@ -2014,6 +2043,9 @@
   width: auto;
   font-size: 12.5px;
   border-radius: 9px;
+  /* 窄屏下「复制全部」四个字会被挤成两行，标题栏高度跟着抖 */
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .qa-log-body {
   padding-top: 10px;
@@ -2061,6 +2093,32 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* 耗时诊断的摘要比调用记录长（房间名 + 本地 + API），窄屏下尾部会被省略号
+   吃掉，而尾部正好是 API 耗时。这里允许折行、不加省略号。 */
+.qa-perf-log-item .qa-log-item-detail {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+/* 消息列表顶部「展开更早消息」：只在还有未挂载的历史时出现 */
+.qa-load-earlier {
+  display: block;
+  width: 100%;
+  margin: 2px 0 10px;
+  padding: 9px 12px;
+  border: 1px dashed var(--qa-border-subtle);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--qa-text-secondary);
+  font-size: calc(12px * var(--app-text-scale, 1));
+  cursor: pointer;
+}
+.qa-load-earlier:active {
+  background: var(--qa-state-hover);
+  color: var(--qa-accent);
 }
 .qa-log-chevron-open {
   transform: rotate(90deg);
@@ -2123,9 +2181,6 @@
 .qa-log-item.is-slow .qa-log-item-time,
 .qa-log-item.is-slow .qa-log-item-detail {
   color: #b45309;
-}
-.qa-log-chevron-open {
-  transform: rotate(90deg);
 }
 /* 分段渲染的诊断行：彼此不叠外边距，视觉上仍是一整块 */
 .qa-perf-line {

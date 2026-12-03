@@ -114,6 +114,9 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_qa_page_chars",
           "ai_phone_qa_max_output_tokens",
           "ai_phone_qa_max_rounds",
+          // 生成耗时打点（聊天室 20 条 + 工坊 20 条）。必须登记在这里，
+          // 否则「缓存与未分类数据」的 includeAll 清理会把它扫走，闪退后想看的记录就没了。
+          "ai_phone_perf_traces_v1",
         ],
       },
       {

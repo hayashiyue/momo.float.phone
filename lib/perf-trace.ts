@@ -12,7 +12,15 @@
 
 export type PerfTraceSegmentKey = "timeline" | "shortTerm" | "memory" | "assemble";
 
+export type PerfTraceChannel = "chat" | "qa";
+
 export type PerfTrace = {
+    /** 唯一 id：生成开始先落一条 pending，结束时用同一个 id 原地更新 */
+    id: string;
+    /** 分桶：聊天室与工坊各占 20 条，互不挤占 */
+    channel: PerfTraceChannel;
+    /** true = 已开始但还没结束（若重开后仍是 true，说明那次生成中途闪退了） */
+    pending?: boolean;
     /** 记录时刻（毫秒时间戳） */
     at: number;
     /** 来源：单聊 / 群聊 / 工坊 / 后台总结等，直接展示给用户看 */
@@ -49,10 +57,16 @@ export type PerfTrace = {
     };
 };
 
-const MAX_TRACES = 20;
+const MAX_TRACES_PER_CHANNEL = 20;
+// 持久化：闪退后重开小手机，之前那几次记录必须还在。
+// 用 localStorage 而不是 kv-db：写要同步完成——异步落盘的话，进程被杀之前
+// 那次写可能根本没执行，等于没做。单次写入约 15KB，发生在生成开始与结束两个
+// 低频时点，不是高频路径。
+const STORAGE_KEY = "ai_phone_perf_traces_v1";
 
-const _traces: PerfTrace[] = [];
+const _buckets: Record<PerfTraceChannel, PerfTrace[]> = { chat: [], qa: [] };
 const _listeners = new Set<() => void>();
+let _loadedFromStorage = false;
 
 function notify(): void {
     _listeners.forEach(fn => {
@@ -65,10 +79,56 @@ function safeMs(value: unknown): number {
     return Math.max(0, Math.round(n));
 }
 
-/** 记一条打点。任何异常都静默吞掉，绝不影响主流程。 */
+/** 从 localStorage 恢复一次；坏数据直接丢弃，绝不因为存档损坏拖垮打点器 */
+function ensureLoaded(): void {
+    if (_loadedFromStorage) return;
+    _loadedFromStorage = true;
+    try {
+        if (typeof window === "undefined") return;
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return;
+        const record = parsed as Record<string, unknown>;
+        for (const channel of ["chat", "qa"] as const) {
+            const list = record[channel];
+            if (!Array.isArray(list)) continue;
+            const valid = list.filter((item): item is PerfTrace => (
+                Boolean(item) && typeof item === "object"
+                && typeof (item as PerfTrace).id === "string"
+                && typeof (item as PerfTrace).at === "number"
+            ));
+            _buckets[channel] = valid.slice(-MAX_TRACES_PER_CHANNEL);
+        }
+    } catch {
+        /* 存档损坏：当作没有记录，不影响本次运行 */
+    }
+}
+
+function persist(): void {
+    try {
+        if (typeof window === "undefined") return;
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(_buckets));
+    } catch {
+        /* 配额满或隐私模式：打点落不了盘，但不影响主流程 */
+    }
+}
+
+/**
+ * 记一条打点，或按 id 原地更新已有那条。
+ *
+ * 用法（防闪退丢记录）：生成开始时先 recordPerfTrace 一条 pending: true，
+ * 结束时用同一个 id 再调一次把 apiMs / pending 补上。中途进程被杀，
+ * 那条 pending 记录已经同步落盘，重开后能看到「开始了但没结束」。
+ *
+ * 任何异常都静默吞掉，绝不影响主流程。
+ */
 export function recordPerfTrace(entry: PerfTrace): void {
     try {
         if (!entry || typeof entry !== "object") return;
+        if (typeof entry.id !== "string" || !entry.id) return;
+        ensureLoaded();
+        const channel: PerfTraceChannel = entry.channel === "qa" ? "qa" : "chat";
         const segments: Record<PerfTraceSegmentKey, number> = {
             timeline: safeMs(entry.segments?.timeline),
             shortTerm: safeMs(entry.segments?.shortTerm),
@@ -77,7 +137,10 @@ export function recordPerfTrace(entry: PerfTrace): void {
         };
         // 总耗时以各段之和为准：调用方传错也不会出现「总比各段之和小」的矛盾数字
         const localMs = segments.timeline + segments.shortTerm + segments.memory + segments.assemble;
-        _traces.push({
+        const normalized: PerfTrace = {
+            id: entry.id,
+            channel,
+            pending: entry.pending === true,
             at: typeof entry.at === "number" && Number.isFinite(entry.at) ? entry.at : Date.now(),
             source: String(entry.source || "未知"),
             roomCount: safeMs(entry.roomCount),
@@ -102,26 +165,41 @@ export function recordPerfTrace(entry: PerfTrace): void {
                 memory: safeMs(entry.chars.memory),
                 historyAndRecent: safeMs(entry.chars.historyAndRecent),
             } : undefined,
-        });
-        while (_traces.length > MAX_TRACES) _traces.shift();
+        };
+        const bucket = _buckets[channel];
+        const existingIndex = bucket.findIndex(item => item.id === normalized.id);
+        if (existingIndex >= 0) bucket[existingIndex] = normalized;
+        else bucket.push(normalized);
+        while (bucket.length > MAX_TRACES_PER_CHANNEL) bucket.shift();
+        persist();
         notify();
     } catch {
         /* 打点失败不影响主流程 */
     }
 }
 
-/** 最近若干条，最新在前 */
-export function getPerfTraces(limit = MAX_TRACES): PerfTrace[] {
+/** 生成开始时调用：拿一个唯一 id，后续结束/报错都用它原地更新 */
+export function createPerfTraceId(channel: PerfTraceChannel): string {
+    return `${channel}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** 某个桶最近若干条，最新在前 */
+export function getPerfTraces(channel: PerfTraceChannel = "chat", limit = MAX_TRACES_PER_CHANNEL): PerfTrace[] {
     try {
-        return _traces.slice(-Math.max(1, limit)).reverse();
+        ensureLoaded();
+        return _buckets[channel].slice(-Math.max(1, limit)).reverse();
     } catch {
         return [];
     }
 }
 
-export function clearPerfTraces(): void {
+/** 清空某个桶（不传则清全部） */
+export function clearPerfTraces(channel?: PerfTraceChannel): void {
     try {
-        _traces.length = 0;
+        ensureLoaded();
+        if (channel) _buckets[channel].length = 0;
+        else { _buckets.chat.length = 0; _buckets.qa.length = 0; }
+        persist();
         notify();
     } catch {
         /* ignore */
@@ -211,7 +289,7 @@ function buildPerfTraceSection(trace: PerfTrace): PerfTraceSection {
     header.push(`  取聊天记录 ${mark(seg.shortTerm)}`);
     header.push(`  查记忆 ${mark(seg.memory)}`);
     header.push(`  拼提示词 ${mark(seg.assemble)}`);
-    header.push(`等待模型：${trace.apiMs == null ? "未返回" : formatPerfMs(trace.apiMs)}${trace.aborted ? "（异常收尾）" : ""}`);
+    header.push(`等待模型：${trace.pending ? "请求中（若停在此态说明期间闪退）" : trace.apiMs == null ? "未返回" : formatPerfMs(trace.apiMs)}${trace.aborted ? "（异常收尾）" : ""}`);
 
     let presetLine: string | null = null;
     let presetName: string | null = null;
@@ -237,7 +315,11 @@ function buildPerfTraceSection(trace: PerfTrace): PerfTraceSection {
             worldBookLine = `  世界书 ${fmtTok(charsToTok(c.worldBook))} tok`;
         }
         footer.push(`  记忆 ${fmtTok(charsToTok(c.memory))} tok`);
-        footer.push(`  聊天记录 ${fmtTok(charsToTok(c.historyAndRecent))} tok`);
+        // 工坊没有独立的聊天记录段：它的上下文里混着对话、工具结果与附件，
+        // 标成「聊天记录」会让人误以为只算对话气泡。
+        footer.push(trace.channel === "qa"
+            ? `  对话与工具上下文 ${fmtTok(charsToTok(c.historyAndRecent))} tok`
+            : `  聊天记录 ${fmtTok(charsToTok(c.historyAndRecent))} tok`);
     }
 
     return { header, presetLine, presetName, worldBookLine, worldBookDetail, footer };
@@ -278,11 +360,12 @@ export function formatSinglePerfTraceForCopy(trace: PerfTrace, index?: number): 
  * 格式化为可直接粘贴给 AI 的纯文本。
  * 每条一段完整诊断，含来源、房间名、总条数 → 选入条数、本地各段与 API 网络耗时、规模账单。
  */
-export function formatPerfTracesForCopy(limit = MAX_TRACES): string {
+export function formatPerfTracesForCopy(channel: PerfTraceChannel = "chat", limit = MAX_TRACES_PER_CHANNEL): string {
     try {
-        const list = getPerfTraces(limit);
+        const list = getPerfTraces(channel, limit);
         if (list.length === 0) return "[耗时打点] 暂无记录";
-        const header = `[耗时打点] 最近 ${list.length} 次 | 本地=手机准备耗时（慢就会点不动/闪退），API=等服务器返回 | 本地段 >=${PERF_TRACE_SLOW_SEGMENT_MS}ms 标 *`;
+        const label = channel === "qa" ? "工坊" : "聊天室";
+        const header = `[耗时打点·${label}] 最近 ${list.length} 次 | 本地=手机准备耗时（慢就会点不动/闪退），API=等服务器返回 | 本地段 >=${PERF_TRACE_SLOW_SEGMENT_MS}ms 标 *`;
         const blocks = list.map((t, i) => formatSinglePerfTraceForCopy(t, i));
         return [header, ...blocks].join("\n\n");
     } catch {

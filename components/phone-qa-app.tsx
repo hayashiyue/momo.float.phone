@@ -97,6 +97,9 @@ type PhoneQaAppProps = {
   onNotice?: (msg: string) => void;
 };
 
+/** 消息列表首屏挂载条数；往上滚到顶或点导航条跳转时再按批展开 */
+const QA_INITIAL_VISIBLE_MESSAGES = 40;
+
 const SUGGESTIONS = [
   "怎么添加我的 API？",
   "聊天没有回复怎么排查？",
@@ -873,6 +876,12 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
     refreshComposerMeta();
   }, [refreshComposerMeta]);
 
+  // 切会话时把挂载条数收回首屏量，否则上一个会话展开过的量会带过来
+  useEffect(() => {
+    setVisibleMsgLimit(QA_INITIAL_VISIBLE_MESSAGES);
+    stickToBottomRef.current = true;
+  }, [snapshot.activeSessionId]);
+
   // 清理原生 tool 调用历史（防报错）：与小卷同款——移除上下文里的工具记录与原生元数据
   const handleClearToolHistory = useCallback(() => {
     if (snapshot.isGenerating) {
@@ -916,6 +925,10 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
   // 停手约 3 秒自动淡出。不做拖动（拖拽态要额外维护坐标与边界夹取，
   // 而固定位置已经能避开正文与输入栏，收益不值这个复杂度）。
   const [navVisible, setNavVisible] = useState(false);
+  // 列表默认只挂最新一批消息：存储里保留 2000 条（历史与提交卡片一条不丢），
+  // 但 DOM 里同时挂上千条含长代码块的 Markdown 会直接把工坊拖到闪退。
+  // 往上滚到顶或点导航条跳转时再按需展开更早的消息。
+  const [visibleMsgLimit, setVisibleMsgLimit] = useState(QA_INITIAL_VISIBLE_MESSAGES);
   const navHideTimerRef = useRef<number | null>(null);
   const navRafRef = useRef<number | null>(null);
 
@@ -949,15 +962,25 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
     const el = bodyRef.current;
     if (el && msg) {
       stickToBottomRef.current = false;
-      const node = el.querySelector<HTMLElement>(`#qa-msg-${msg.id}`);
-      if (node) {
+      // 目标可能落在还没挂载的更早消息区（列表默认只挂最新一批）：
+      // 先展开，等下一帧 DOM 就位再滚，否则 querySelector 找不到节点。
+      // target 为 0 不必特判——滚到首条时 scrollTop 会被钳到 0。
+      const mount = () => {
+        const node = el.querySelector<HTMLElement>(`#qa-msg-${msg.id}`);
+        if (!node) return;
         const elTop = el.getBoundingClientRect().top;
         const nodeTop = node.getBoundingClientRect().top;
         el.scrollTop += nodeTop - elTop - 12;
+      };
+      if (total - target > visibleMsgLimit) {
+        setVisibleMsgLimit(total);
+        window.requestAnimationFrame(() => window.requestAnimationFrame(mount));
+      } else {
+        mount();
       }
     }
     setQaNavIndex(target);
-  }, [messages]);
+  }, [messages, visibleMsgLimit]);
 
   // 重排隐藏定时器：每次续期，停手到点就淡出
   const armNavHideTimer = useCallback((delay = 2800) => {
@@ -1006,11 +1029,8 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
       return;
     }
 
-    // 滚动不再主动显现导航条——按需求「平时滑动不露，点一下内容才露」。
-    // 只更新当前停靠条目，供点亮后显示正确的序号。
-
-    // 找当前视口顶部所在的那一条：放在 rAF 里，避免每次 scroll 都同步量 DOM
-    // （手指滑动时 scroll 每秒触发几十次，同步 getBoundingClientRect 会强制重排掉帧）
+    // 只更新停靠条目，不主动显现导航条（平时滑动不露，点内容才露）。
+    // 量 DOM 放进 rAF：scroll 每秒触发几十次，同步 getBoundingClientRect 会强制重排掉帧。
     if (navRafRef.current !== null) return;
     navRafRef.current = window.requestAnimationFrame(() => {
       navRafRef.current = null;
@@ -1018,14 +1038,16 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
       if (!node) return;
       const elTop = node.getBoundingClientRect().top;
       let found = -1;
-      for (let i = 0; i < messages.length; i += 1) {
+      // 未挂载的更早消息没有 DOM 节点，从已挂载的第一条开始找，别白跑 querySelector
+      const startIdx = Math.max(0, messages.length - visibleMsgLimit);
+      for (let i = startIdx; i < messages.length; i += 1) {
         const target = node.querySelector<HTMLElement>(`#qa-msg-${messages[i].id}`);
         if (!target) continue;
         if (target.getBoundingClientRect().bottom > elTop + 4) { found = i; break; }
       }
       if (found >= 0) setQaNavIndex(found);
     });
-  }, [messages, snapshot.isGenerating]);
+  }, [messages, snapshot.isGenerating, visibleMsgLimit]);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -1283,7 +1305,30 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
           </div>
         ) : (
           <div className="qa-messages">
-            {messages.map((msg) => (
+            {/* 只挂载最近 visibleMsgLimit 条：存储里 2000 条全在，
+                但 DOM 里同时挂上千条 Markdown 会把工坊拖到闪退。 */}
+            {messages.length > visibleMsgLimit && (
+              <button
+                type="button"
+                className="qa-load-earlier"
+                onClick={() => {
+                  // 展开更早的消息会在列表顶部插入内容，不补偿滚动位置的话
+                  // 画面会瞬间跳到新展开的最顶端。先记高度，展开后按差值回填。
+                  const el = bodyRef.current;
+                  const prevHeight = el?.scrollHeight ?? 0;
+                  const prevTop = el?.scrollTop ?? 0;
+                  setVisibleMsgLimit((current) => Math.min(messages.length, current + QA_INITIAL_VISIBLE_MESSAGES));
+                  window.requestAnimationFrame(() => {
+                    const node = bodyRef.current;
+                    if (!node) return;
+                    node.scrollTop = prevTop + (node.scrollHeight - prevHeight);
+                  });
+                }}
+              >
+                ↑ 展开更早的 {messages.length - visibleMsgLimit} 条消息
+              </button>
+            )}
+            {(messages.length > visibleMsgLimit ? messages.slice(-visibleMsgLimit) : messages).map((msg) => (
               <div key={msg.id} id={`qa-msg-${msg.id}`} data-qa-msg-role={msg.role}>
                 <QaMessageItem msg={msg} isStreaming={msg.id === streamingMsgId} onRetry={handleRetry} onViewImage={setViewerImage} onCopy={handleCopyMessage} onEdit={handleEditMessage} />
               </div>
@@ -1307,13 +1352,7 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
             aria-label="跳到最顶部"
             title="跳到最顶部"
             disabled={qaNavIndex <= 0}
-            onClick={() => {
-              stickToBottomRef.current = false;
-              const el = bodyRef.current;
-              if (el) el.scrollTop = 0;
-              setQaNavIndex(0);
-              armNavHideTimer(3500);
-            }}
+            onClick={() => navJump(0)}
           >
             <ArrowUp size={15} strokeWidth={2.2} />
           </button>
@@ -1831,13 +1870,15 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
    生成耗时诊断面板：与「调用记录」平级的独立弹窗。
    排版刻意复用调用记录那套类名与折叠结构，两个界面看起来像同一个系统。
    ══════════════════════════════════════════ */
-/** 同一秒内可能有多条记录，用序号参与 key 保证唯一 */
+/** 每条记录自带唯一 id（生成开始分配，结束原地更新），直接拿它做 key */
 function traceKey(trace: PerfTrace): string {
-  return `${trace.at}:${trace.source}:${trace.localMs}:${trace.roomCount}`;
+  return trace.id;
 }
 
 function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice?: (msg: string) => void }) {
-  const [traces, setTraces] = useState<PerfTrace[]>(() => getPerfTraces());
+  // 聊天室与工坊各自独立 20 条：在小坊连发上百句也挤不掉聊天室的记录。
+  const [channel, setChannel] = useState<"chat" | "qa">("chat");
+  const [traces, setTraces] = useState<PerfTrace[]>(() => getPerfTraces("chat"));
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
@@ -1845,12 +1886,12 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
   useEffect(() => {
     // 用订阅而不是轮询：弹窗开着时若正好有一次生成结束，记录会立刻出现在列表里，
     // 不必等到下一秒。unsubscribe 在卸载时摘掉，不留监听。
-    setTraces(getPerfTraces());
-    return subscribePerfTraces(() => setTraces(getPerfTraces()));
-  }, []);
+    setTraces(getPerfTraces(channel));
+    return subscribePerfTraces(() => setTraces(getPerfTraces(channel)));
+  }, [channel]);
 
   const copyAll = () => {
-    navigator.clipboard?.writeText(formatPerfTracesForCopy()).then(
+    navigator.clipboard?.writeText(formatPerfTracesForCopy(channel)).then(
       () => {
         setCopiedAll(true);
         onNotice?.("已复制全部诊断");
@@ -1892,7 +1933,7 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
                 <button
                   type="button"
                   className="qa-sheet-btn"
-                  onClick={() => { clearPerfTraces(); setTraces([]); }}
+                  onClick={() => { clearPerfTraces(channel); setTraces([]); }}
                 >
                   清空
                 </button>
@@ -1904,9 +1945,28 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
           </div>
         </div>
         <div className="qa-sheet-body hide-scrollbar qa-log-body">
+          {/* 分桶切换：聊天室与工坊各自独立 20 条，互不挤占。默认看聊天室。 */}
+          <div className="qa-perf-tabs">
+            <button
+              type="button"
+              className={`qa-perf-tab${channel === "chat" ? " is-active" : ""}`}
+              onClick={() => { setChannel("chat"); setExpandedKey(null); }}
+            >
+              聊天室
+            </button>
+            <button
+              type="button"
+              className={`qa-perf-tab${channel === "qa" ? " is-active" : ""}`}
+              onClick={() => { setChannel("qa"); setExpandedKey(null); }}
+            >
+              工坊
+            </button>
+          </div>
           {traces.length === 0 ? (
             <p className="qa-sheet-note">
-              还没有记录。在聊天室或工坊发一条消息，这里就会出现分段耗时与规模账单。
+              {channel === "qa"
+                ? "还没有工坊记录。在小坊发一条消息，这里就会出现分段耗时与规模账单。"
+                : "还没有聊天室记录。在聊天室点一次生成，这里就会出现分段耗时与规模账单。"}
             </p>
           ) : (
             <>
@@ -1932,7 +1992,9 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
                           <span className="qa-log-item-detail">
                             {trace.roomName || trace.source}
                             {` · 本地 ${formatPerfMs(trace.localMs)}`}
-                            {` · API ${trace.apiMs == null ? "未返回" : formatPerfMs(trace.apiMs)}`}
+                            {trace.pending
+                              ? " · 请求中（未完成）"
+                              : ` · API ${trace.apiMs == null ? "未返回" : formatPerfMs(trace.apiMs)}`}
                           </span>
                         </div>
                         <ChevronRight size={15} className={isOpen ? "qa-log-chevron-open" : ""} />

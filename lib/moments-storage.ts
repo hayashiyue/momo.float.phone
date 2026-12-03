@@ -145,10 +145,33 @@ export function loadAllMomentComments(): MomentComment[] {
     return _commentsCache ?? [];
 }
 
+// 按 postId 分组缓存：私改.md 第 6 条。assembleNativeTimeline 扫朋友圈时每条 post
+// 都要调一次 loadMomentComments，原实现每次都全量 filter + sort 整张评论表，
+// 80 条 post 就是 80 遍全表扫描。这里按「评论表引用 + 长度」失效，写操作显式清空。
+const _commentsByPostMemoMap = new Map<string, MomentComment[]>();
+let _commentsMemoSource: MomentComment[] | null = null;
+let _commentsMemoLength = -1;
+
+function invalidateCommentMemo(): void {
+    _commentsByPostMemoMap.clear();
+    _commentsMemoSource = null;
+    _commentsMemoLength = -1;
+}
+
 export function loadMomentComments(postId: string): MomentComment[] {
-    return loadAllMomentComments()
+    const all = loadAllMomentComments();
+    if (_commentsMemoSource !== all || _commentsMemoLength !== all.length) {
+        _commentsByPostMemoMap.clear();
+        _commentsMemoSource = all;
+        _commentsMemoLength = all.length;
+    }
+    const cached = _commentsByPostMemoMap.get(postId);
+    if (cached) return cached.slice();
+    const filtered = all
         .filter(c => c.postId === postId)
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    _commentsByPostMemoMap.set(postId, filtered);
+    return filtered.slice();
 }
 
 export function addMomentComment(comment: Omit<MomentComment, "id" | "createdAt"> & { createdAt?: string }): MomentComment {
@@ -158,6 +181,7 @@ export function addMomentComment(comment: Omit<MomentComment, "id" | "createdAt"
         createdAt: comment.createdAt ?? new Date().toISOString(),
     };
     _commentsCache = [...loadAllMomentComments(), newComment];
+    invalidateCommentMemo();
     dbPutComment(newComment);
     return newComment;
 }
@@ -177,12 +201,14 @@ export function updateMomentComment(commentId: string, patch: Partial<MomentComm
     };
     _commentsCache = [...comments];
     _commentsCache[idx] = updated;
+    invalidateCommentMemo();
     dbPutComment(updated);
     return updated;
 }
 
 export function deleteMomentComment(commentId: string): void {
     _commentsCache = loadAllMomentComments().filter(c => c.id !== commentId);
+    invalidateCommentMemo();
     dbDeleteComment(commentId);
 }
 
@@ -201,6 +227,7 @@ export function deleteMomentCommentThread(commentId: string): string[] {
     }
 
     _commentsCache = comments.filter(c => !deleteIds.has(c.id));
+    invalidateCommentMemo();
     deleteIds.forEach(id => dbDeleteComment(id));
     return Array.from(deleteIds);
 }

@@ -16,7 +16,11 @@ import {
   normalizeNovelAiSteps,
 } from "@/lib/novelai-image-config";
 
-export const maxDuration = 60;
+// Netlify 部署：心跳流式响应（x-stream-heartbeat）可维持 120s 以上连接。
+// 不要照搬 Vercel Hobby 的 60s 硬上限——那会把「面对面」这类
+// 1024x1536 + 多参考图的慢生图在完成前掐断，钱照扣图丢失。
+// 仅当部署在 Vercel Hobby 时才需要改回 60。
+export const maxDuration = 120;
 
 type ImageGenerationRequest = {
   provider?: "openai" | "novelai";
@@ -187,7 +191,7 @@ async function runNovelAiGeneration(input: ImageGenerationRequest): Promise<{ st
     });
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 54_000);
+    const timeout = setTimeout(() => controller.abort(), 115_000);
     let res: Response;
     try {
       res = await externalFetch(url, { method: "POST", headers, body, signal: controller.signal });
@@ -275,7 +279,7 @@ async function runImageGeneration(input: ImageGenerationRequest, returnImageUrl:
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 54_000);
+    const timeout = setTimeout(() => controller.abort(), 115_000);
     let res: Response;
     try {
       res = await externalFetch(url, { method: "POST", headers, body, signal: controller.signal });

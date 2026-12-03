@@ -3,7 +3,7 @@ import { QA_TOOLS, formatQaToolSubtitle, type QaCreatedContent, type QaProposedC
 import { loadQaGithubConfig } from "./qa-github";
 import { commitQaFiles, revertQaCommit, type QaCommitResult } from "./qa-github-write";
 import { kvGet, kvRemove, kvSet, registerKvMigration } from "./kv-db";
-import { recordPerfTrace } from "./perf-trace";
+import { recordPerfTrace, createPerfTraceId } from "./perf-trace";
 
 // ── 答疑 App 会话存储 ─────────────────────────────────
 // 模式与 mascot-chat-store 一致：裸 IndexedDB + 模块级单例 + subscribe/snapshot。
@@ -17,7 +17,12 @@ const QA_DB_VERSION = 2;
 const QA_STORE = "qa";
 const QA_STATE_KEY = "state";
 const MAX_SESSIONS = 30;
-const MAX_MESSAGES_PER_SESSION = 200;
+// UI 消息列表容量：只影响屏幕上能回溯多少条历史，不影响模型上下文
+// （模型读的是 session.context，由 100 万字符预算独立控制）。
+// 原来是 200 条——聊满 100 轮后，最上面发给小坊的守则、以及早期生成的
+// 提交卡片会被 slice 直接砍掉，撤销入口再也找不回来。放宽到 2000，
+// 并在裁剪时保护所有带 pendingCommit 的消息。
+const MAX_MESSAGES_PER_SESSION = 2000;
 
 export type QaToolStatus = { name: string; running: boolean; success?: boolean; detail?: string; result?: string; subtitle?: string };
 
@@ -26,6 +31,29 @@ export type QaTextAttachment = { name: string; content: string };
 export const QA_TEXT_ATTACHMENT_MAX_BYTES = 1024 * 1024;
 export const QA_TEXT_ATTACHMENTS_MAX_COUNT = 6;
 export const QA_TEXT_ATTACHMENTS_MAX_CHARS = 200_000;
+
+/**
+ * 超出容量时从最旧的开始丢，但带 pendingCommit 的消息（提交卡片，撤销入口）
+ * 一律保留——它们是用户在界面上唯一能撤销已提交改动的地方。
+ */
+function trimQaMessages(messages: QaMsg[]): QaMsg[] {
+    if (messages.length <= MAX_MESSAGES_PER_SESSION) return messages;
+    const excess = messages.length - MAX_MESSAGES_PER_SESSION;
+    const pinned = new Set<string>();
+    for (const msg of messages) {
+        if (msg.pendingCommit) pinned.add(msg.id);
+    }
+    let dropped = 0;
+    const kept: QaMsg[] = [];
+    for (const msg of messages) {
+        if (dropped < excess && !pinned.has(msg.id)) {
+            dropped += 1;
+            continue;
+        }
+        kept.push(msg);
+    }
+    return kept;
+}
 
 export function validateQaTextAttachments(files?: QaTextAttachment[]): string | null {
     if (!files?.length) return null;
@@ -645,7 +673,9 @@ export async function sendQaMessage(
         ...s,
         title: s.messages.length === 0 ? autoTitle(trimmed || "（图片/附件）") : s.title,
         updatedAt: Date.now(),
-        messages: [...s.messages, ...(options?.silentUser ? [] : [userMsg]), assistantMsg].slice(-MAX_MESSAGES_PER_SESSION),
+        // 裁剪时保护所有带 pendingCommit 的消息：提交卡片是撤销入口，
+        // 被 slice 砍掉就再也找不回来了，宁可多留几十条。
+        messages: trimQaMessages([...s.messages, ...(options?.silentUser ? [] : [userMsg]), assistantMsg]),
         context: [...sessionContext(s), { ...nextEntry, turn: assistantMsg.id }],
     }));
 
@@ -739,6 +769,19 @@ export async function sendQaMessage(
     // 打点用的局部变量声明在 try 之外：finally 要读它们，块内 const 会作用域丢失
     let perfQaT0 = 0;
     let perfQaRoomCount = 0;
+    let perfQaPickedCount = 0;
+    let perfQaChars = 0;
+    let perfQaTraceId = "";
+    // 本地组装耗时：收官时要原样带回去。recordPerfTrace 内部以各段之和为 localMs，
+    // 若收官时把 assemble 传 0，就会把 pending 那条记下的真实耗时覆盖掉。
+    let perfQaAssembleMs = 0;
+    // API 段起点：组装完成、请求即将发出那一刻
+    let perfQaApiStart = 0;
+    // 生成开始时刻：收官时原样带回，不能用 Date.now() 覆盖成结束时刻，
+    // 否则记录里的时间会变成「几点结束」，看「几点开始卡的」就错了。
+    const perfQaAt = Date.now();
+    // 本地准备起点必须取在这里：下面的 history 过滤/map 与 sessionContext 都是实打实的开销。
+    perfQaT0 = typeof performance !== "undefined" ? performance.now() : 0;
     try {
         const history = (getActiveSession()?.messages ?? [])
             .filter((m) => m.id !== assistantMsg.id && !m.error)
@@ -746,9 +789,36 @@ export async function sendQaMessage(
         const contextForTurn = sessionContext(sessions.find((s) => s.id === sessionId) ?? session);
 
         const autoCommit = loadQaGithubConfig()?.writeMode === "auto";
-        // 工坊只有一条组装链路（无时间线/记忆分段），本地耗时统一记在「组装」段
-        perfQaT0 = typeof performance !== "undefined" ? performance.now() : 0;
+        // 工坊只有一条组装链路（无时间线/记忆分段），本地耗时统一记在「组装」段。
         perfQaRoomCount = history.length;
+        // 实际送入模型的是 context（与 UI 消息数无关），口径按 entryChars 全量算
+        perfQaPickedCount = contextForTurn.length;
+        perfQaChars = contextForTurn.reduce((sum, entry) => sum + entryChars(entry), 0);
+        // 先把这条记录同步落盘（pending: true）。若随后闪退，重开后能看到
+        // 「请求中（若停在此态说明期间闪退）」，带着真实的本地耗时与规模。
+        perfQaTraceId = createPerfTraceId("qa");
+        try {
+            const elapsed = typeof performance !== "undefined" ? performance.now() - perfQaT0 : 0;
+            recordPerfTrace({
+                id: perfQaTraceId,
+                channel: "qa",
+                pending: true,
+                at: perfQaAt,
+                source: "工坊",
+                roomCount: perfQaRoomCount,
+                segments: { timeline: 0, shortTerm: 0, memory: 0, assemble: Math.round(elapsed) },
+                localMs: Math.round(elapsed),
+                apiMs: null,
+                aborted: false,
+                roomName: `工坊·${session.title || "新对话"}`,
+                pickedCount: perfQaPickedCount,
+                promptMessageCount: perfQaPickedCount + 1,
+                chars: { total: perfQaChars, preset: 0, worldBook: 0, memory: 0, historyAndRecent: perfQaChars },
+            });
+        } catch { /* 打点失败不影响主流程 */ }
+        // API 段起点必须取在「组装之后、请求之前」。用 perfQaT0 会把这几十毫秒的
+        // 本地组装也算进等待模型里，两个数字就混成一个了。
+        perfQaApiStart = typeof performance !== "undefined" ? performance.now() : 0;
         await callQaAgent(history, {
             signal: controller.signal,
             autoCommit,
@@ -949,24 +1019,30 @@ export async function sendQaMessage(
             );
         }
     } finally {
-        // 工坊打点：本地段只有「组装」（含 history/context 组装与请求体序列化），
-        // 其余记 0；apiMs 记整轮 callQaAgent 往返（含工具轮次），是工坊「真实等待」。
+        // 工坊打点收官：用同一个 id 原地更新那条 pending 记录，不新增。
+        // 本地段 = 组装（sessionContext + 消息转换 + 系统提示词构建）；
+        // apiMs = 整轮 callQaAgent 往返（含所有工具轮次），是工坊的「真实等待」。
         try {
-            const active = getActiveSession();
-            const contextChars = sessionContext(active ?? session).reduce((sum, entry) => sum + entry.content.length, 0);
-            recordPerfTrace({
-                at: Date.now(),
-                source: "工坊",
-                roomCount: perfQaRoomCount,
-                segments: { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 },
-                localMs: 0,
-                apiMs: typeof performance !== "undefined" ? performance.now() - perfQaT0 : null,
-                aborted: controller.signal.aborted,
-                roomName: `工坊·${active?.title || "新对话"}`,
-                pickedCount: perfQaRoomCount,
-                promptMessageCount: perfQaRoomCount,
-                chars: { total: contextChars, preset: 0, worldBook: 0, memory: 0, historyAndRecent: contextChars },
-            });
+            if (perfQaTraceId) {
+                recordPerfTrace({
+                    id: perfQaTraceId,
+                    channel: "qa",
+                    pending: false,
+                    at: perfQaAt,
+                    source: "工坊",
+                    roomCount: perfQaRoomCount,
+                    segments: { timeline: 0, shortTerm: 0, memory: 0, assemble: perfQaAssembleMs },
+                    localMs: perfQaAssembleMs,
+                    apiMs: perfQaApiStart > 0 && typeof performance !== "undefined"
+                        ? performance.now() - perfQaApiStart
+                        : null,
+                    aborted: controller.signal.aborted,
+                    roomName: `工坊·${getActiveSession()?.title || session.title || "新对话"}`,
+                    pickedCount: perfQaPickedCount,
+                    promptMessageCount: perfQaPickedCount + 1,
+                    chars: { total: perfQaChars, preset: 0, worldBook: 0, memory: 0, historyAndRecent: perfQaChars },
+                });
+            }
         } catch { /* 打点失败不影响主流程 */ }
         // 清掉挂起的尾随刷新：否则本轮结束后定时器会把旧 patch 再刷一次
         disposePaint();

@@ -25,10 +25,13 @@ export async function retrieveMemoriesForPrompt(
 
     const budget = config.longTermTokenBudget;
 
-    // Calculate total tokens for all entries
+    // Calculate total tokens for all entries（只算一遍，后面复用，不重复跑 estimateTokens 正则）
+    const tokenCosts: number[] = new Array(longTermEntries.length);
     let totalTokens = 0;
-    for (const entry of longTermEntries) {
-        totalTokens += estimateTokens(entry.content) + 4;
+    for (let i = 0; i < longTermEntries.length; i += 1) {
+        const cost = estimateTokens(longTermEntries[i].content) + 4;
+        tokenCosts[i] = cost;
+        totalTokens += cost;
     }
 
     // Strategy 1: all fit within budget → return all
@@ -54,10 +57,18 @@ export async function retrieveMemoriesForPrompt(
     }
 
     // Strategy 3: no embedding support → newest first, fill by budget
-    const sorted = [...longTermEntries].sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-    return fillByBudget(sorted, budget);
+    // loadMemoryEntries 返回的数组本来就按 createdAt 升序排好（memory-storage 里排过），
+    // 原实现 [...] 克隆 3000 条再 sort、比较器里每次都 new Date() 两个对象（约 7 万次分配），
+    // 只是为了从最新往最旧取。这里直接从尾部倒序遍历，语义等价、零分配。
+    const picked: MemoryEntry[] = [];
+    let used = 0;
+    for (let i = longTermEntries.length - 1; i >= 0; i -= 1) {
+        const cost = tokenCosts[i];
+        if (used + cost > budget) break;
+        picked.push(longTermEntries[i]);
+        used += cost;
+    }
+    return picked;
 }
 
 export async function retrieveCoreMemoriesForPrompt(
@@ -67,13 +78,15 @@ export async function retrieveCoreMemoriesForPrompt(
     const coreEntries = await loadMemoryEntriesByType(characterId, "core");
     if (coreEntries.length === 0) return [];
 
+    // 5200 条全量排序。localeCompare 走完整本地化规则，比原始比较慢 1~2 个数量级；
+    // 这里比较的是 ISO 时间戳字符串，字典序即时间序，直接用 > < 比较，语义完全等价。
     const sorted = [...coreEntries].sort((a, b) => {
         const aActive = a.metadata?.active ? 1 : 0;
         const bActive = b.metadata?.active ? 1 : 0;
         if (aActive !== bActive) return bActive - aActive;
         const aDate = String(a.metadata?.eventDate ?? a.updatedAt ?? a.createdAt);
         const bDate = String(b.metadata?.eventDate ?? b.updatedAt ?? b.createdAt);
-        return bDate.localeCompare(aDate);
+        return bDate > aDate ? 1 : bDate < aDate ? -1 : 0;
     });
 
     return fillByBudget(sorted, config.coreMemoryTokenBudget);

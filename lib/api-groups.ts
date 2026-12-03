@@ -46,22 +46,22 @@ export function saveApiSortMode(mode: ApiSortMode): void {
 }
 
 /**
- * 首字符分组：0 = 中文，1 = 特殊符号，2 = 英文/数字。
- * 列表整体顺序就是 中文 → 特殊符号 → 英文。
+ * 首字符分组：0 = 英文/数字，1 = 特殊符号，2 = 中文。
+ * 列表整体顺序就是 英文/数字 → 特殊符号 → 中文。
  */
 function labelClassRank(text: string): number {
     if (!text) return 2;
     const code = text.charCodeAt(0);
-    // 统一表意文字（含扩展 A、兼容区）、假名、谚文 → 中文组
+    // ASCII 字母与数字 → 英文组（排最前）
+    if ((code >= 0x30 && code <= 0x39)
+        || (code >= 0x41 && code <= 0x5a)
+        || (code >= 0x61 && code <= 0x7a)) return 0;
+    // 统一表意文字（含扩展 A、兼容区）、假名、谚文 → 中文组（排最后）
     if ((code >= 0x4e00 && code <= 0x9fff)
         || (code >= 0x3400 && code <= 0x4dbf)
         || (code >= 0xf900 && code <= 0xfaff)
         || (code >= 0x3040 && code <= 0x30ff)
-        || (code >= 0xac00 && code <= 0xd7af)) return 0;
-    // ASCII 字母与数字 → 英文组
-    if ((code >= 0x30 && code <= 0x39)
-        || (code >= 0x41 && code <= 0x5a)
-        || (code >= 0x61 && code <= 0x7a)) return 2;
+        || (code >= 0xac00 && code <= 0xd7af)) return 2;
     // 其余（半角/全角标点、emoji 等）→ 特殊符号组
     return 1;
 }
@@ -76,7 +76,7 @@ function isNumericSegment(segment: string): boolean {
 }
 
 /**
- * 名称比较：中文 → 特殊符号 → 英文，组内自然序。
+ * 名称比较：英文/数字 → 特殊符号 → 中文，组内自然序。
  *
  * 数字段一律按真实数值升序比较，不走 localeCompare 的 numeric：
  * localeCompare 只认整数段、不认小数点，会把 gpt-image-2.6 的 "2.6" 拆成 2|.|6，

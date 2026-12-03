@@ -206,10 +206,23 @@ function* assembleNativeTimeline(
     const directSessions = sessions.filter(s => !s.isGroup && s.contactId === characterId && matchesChatAccount(s) && s.id !== options?.excludeChatSessionId);
     const groupSessions = sessions.filter(s => s.isGroup && s.participantIds?.includes(characterId) && matchesChatAccount(s));
 
+    // 短期记忆只需要最近的一小段：私改.md 第 7 条里短期记忆硬上限是 400 条 / 20 条预算，
+    // 远古消息无论如何都进不了 Prompt。原实现对「其它群聊」「其它私聊」「朋友圈」
+    // 都从第 1 条正序全扫，13817 条房间里这就是 666ms 的大头。
+    // 只在组装短期记忆时（未传 afterTimestamp）才截窗口；长期记忆总结传了
+    // afterTimestamp，必须从上次总结点往后扫，绝不能截尾。
+    // 长期记忆总结（afterTimestamp）不能截成 0——那会把上次总结之后的所有记录
+    // 全扫一遍，13817 条房间里一次总结要遍历全部远古消息，正好卡在生成结束后
+    // 用户去点设置页的那一刻。改成尾部 500 条：总结本来就只需要增量，
+    // 500 条远大于单次总结窗口，同时彻底与房间总条数脱钩。
+    const scanWindow = options?.afterTimestamp ? 500 : 100;
+    const momentWindow = options?.afterTimestamp ? 500 : 80;
+
     // Process group sessions
     for (const gs of groupSessions) {
         const sessionUserName = resolveChatAccountUserIdentity(gs.chatAccountId, undefined, "group_chat")?.name || gs.userNickname || userName;
-        const messages = loadChatMessages(gs.id);
+        const allMessages = loadChatMessages(gs.id);
+        const messages = scanWindow > 0 && allMessages.length > scanWindow ? allMessages.slice(-scanWindow) : allMessages;
         for (const msg of messages) {
             if (++processedMessages % 100 === 0) yield;
             if (msg.isRetracted) continue;
@@ -304,7 +317,8 @@ function* assembleNativeTimeline(
 
     for (const session of directSessions) {
         const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
-        const messages = loadChatMessages(session.id);
+        const allMessages = loadChatMessages(session.id);
+        const messages = scanWindow > 0 && allMessages.length > scanWindow ? allMessages.slice(-scanWindow) : allMessages;
         for (const msg of messages) {
             if (++processedMessages % 100 === 0) yield;
             if (msg.isRetracted) continue;
@@ -429,7 +443,10 @@ function* assembleNativeTimeline(
 
     // ── Moments posts & comments (grouped by post) ──
     // Each post + its comments become ONE timeline entry.
-    const posts = loadMomentPosts();
+    // 朋友圈同样只取最近的一段：loadMomentPosts 是 newest first，取前 N 条即最新 N 条。
+    // 长期记忆总结（afterTimestamp）必须全扫，不能截。
+    const allPosts = loadMomentPosts();
+    const posts = momentWindow > 0 && allPosts.length > momentWindow ? allPosts.slice(0, momentWindow) : allPosts;
     for (const post of posts) {
         if (++processedMessages % 100 === 0) yield;
         if (!canCharacterSeeMomentPost(post, characterId)) continue;

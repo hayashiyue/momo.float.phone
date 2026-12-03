@@ -232,7 +232,15 @@ async function combineReferenceImagesForEdit(
       context.textBaseline = "middle";
       context.fillText(item.label, x + cell / 2, y + cell + labelHeight / 2, cell - 24);
     });
-    return canvas.toDataURL("image/png");
+    // 多图合成板导出 JPEG 而不是无损 PNG：2 列 × N 行的 512px 画布导出 PNG 是
+    // 2~3MB base64，服务端中转模式下要经历「浏览器→Netlify→生图 API」两次接力上传，
+    // 光上传就吃掉 15~25 秒，慢生图（面对面强制 1024x1536 + 多参考图）必被超时掐断。
+    // JPEG 0.88 同画质下体积降到百 KB 级，上传耗时降到 1 秒内，视觉效果无差别。
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+    // 释放 WebKit Canvas GPU 内存
+    canvas.width = 0;
+    canvas.height = 0;
+    return dataUrl;
   } catch {
     if (requireAll) throw new Error("参考图读取或合成失败，请检查各角色图片，或选择纯文字生图。");
     return references[0].dataUrl;

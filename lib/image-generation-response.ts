@@ -69,11 +69,14 @@ export async function readImageStreamResult(response: Response, controller: Abor
   // 平台强杀（Netlify 60s 硬上限）后，WebKit 的 reader.read() 可能既不 resolve
   // 也不 reject，只有 25s idle 重置会被心跳无限推迟，界面永久转圈。
   // 这里加一条不受心跳影响的总 deadline，到点主动 abort 让调用方的 catch 收尾。
-  const totalDeadline = Date.now() + 62_000;
+  // 125s：服务端上游超时是 115s（Netlify 心跳流式可维持 120s+），这里多留 10s 收尾余量。
+  // 不要改回 62s——那会早于服务端返回，把「面对面」这类慢生图（1024x1536 + 多参考图）
+  // 在结果到达前掐断。25s idle 检测仍然生效：平台真被强杀、心跳停了，25s 内必退出。
+  const totalDeadline = Date.now() + 125_000;
   // 总 deadline 只在循环外建一个定时器：到点直接 abort，reader.read() 会随之 reject。
   // 循环内改用「读之前先看时间」的廉价判断，避免每个 chunk 都新建 Promise 与定时器、
   // 把未触发的闭包整条挂在 race 链上。
-  const deadlineTimer = setTimeout(() => controller.abort(), 62_000);
+  const deadlineTimer = setTimeout(() => controller.abort(), 125_000);
   try {
     for (;;) {
       if (Date.now() > totalDeadline) {
