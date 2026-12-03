@@ -188,9 +188,36 @@ export function kvGet(key: string): string | null {
     return null;
 }
 
+// KV 内容写入版本号：跨应用时间线扫描的缓存据此判断「其它应用有没有新数据」。
+// 只统计会影响时间线内容的写入；日志、打点、防抖计时这类高频非内容键不算，
+// 否则发一次消息就白白让缓存失效。
+let _contentWriteVersion = 0;
+
+function isTimelineIrrelevantKey(key: string): boolean {
+    return key.startsWith("ai_phone_api_logs")
+        || key.startsWith("ai_phone_qa_api_logs")
+        || key.startsWith("ai_phone_qa_")
+        || key.startsWith("ai_phone_followup_")
+        || key.startsWith("ai_phone_bridge_sync_")
+        || key.startsWith("ai_phone_perf_")
+        || key.startsWith("ai_phone_push_")
+        || key.startsWith("ai_phone_memory_counter")
+        || key.startsWith("ai_phone_weixin_cloud_");
+}
+
+/** 内容类 KV 的写入版本号；时间线缓存靠它判断是否需要重扫 */
+export function getKvContentWriteVersion(): number {
+    return _contentWriteVersion;
+}
+
+function noteContentWrite(key: string): void {
+    if (!isTimelineIrrelevantKey(key)) _contentWriteVersion += 1;
+}
+
 // ── Write: update cache + fire-and-forget to IDB ──
 export function kvSet(key: string, value: string): void {
     _cache.set(key, value);
+    noteContentWrite(key);
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
     kvDb.entries.put({ key, value }).then(() => {
         if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
@@ -204,6 +231,7 @@ export function kvSet(key: string, value: string): void {
 
 export async function kvSetAsync(key: string, value: string): Promise<void> {
     _cache.set(key, value);
+    noteContentWrite(key);
     if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
     try {
         await kvDb.entries.put({ key, value });
@@ -220,6 +248,7 @@ export async function kvSetAsync(key: string, value: string): Promise<void> {
 // ── Delete ──
 export function kvRemove(key: string): void {
     _cache.delete(key);
+    noteContentWrite(key);
     if (isManagedLegacyKey(key)) removeLegacyLocalStorageKey(key);
     kvDb.entries.delete(key).catch(err =>
         console.warn("[KvDB] delete failed:", key, err));
@@ -246,6 +275,7 @@ export async function kvReadPersisted(key: string): Promise<string | null> {
 export async function kvDeletePersisted(key: string): Promise<void> {
     await kvDb.entries.delete(key);
     _cache.delete(key);
+    noteContentWrite(key);
     if (isManagedLegacyKey(key)) removeLegacyLocalStorageKey(key);
 }
 

@@ -183,7 +183,11 @@ async function normalizeReferenceImageForEdit(
     } else {
       context.drawImage(image, 0, 0, width, height);
     }
-    return canvas.toDataURL("image/png");
+    const out = canvas.toDataURL("image/png");
+    // 释放 WebKit Canvas 的 GPU 内存：多参考图轮次不清零会把显存顶到 Jetsam 红线
+    canvas.width = 0;
+    canvas.height = 0;
+    return out;
   } catch {
     return dataUrl;
   }

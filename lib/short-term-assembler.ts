@@ -11,6 +11,7 @@ import { loadCharacters } from "./character-storage";
 import { resolveUserIdentity } from "./settings-storage";
 import { resolveChatAccountUserIdentity } from "./chat-scope-storage";
 import { loadMemoryConfig } from "./memory-storage";
+import { getKvContentWriteVersion } from "./kv-db";
 import type { MemoryConfig } from "./memory-types";
 import { estimateTokens } from "./token-counter";
 import { loadStoryProjectionEntries } from "./story-storage";
@@ -224,7 +225,10 @@ function* assembleNativeTimeline(
         const allMessages = loadChatMessages(gs.id);
         const messages = scanWindow > 0 && allMessages.length > scanWindow ? allMessages.slice(-scanWindow) : allMessages;
         for (const msg of messages) {
-            if (++processedMessages % 100 === 0) yield;
+            // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
@@ -320,7 +324,10 @@ function* assembleNativeTimeline(
         const allMessages = loadChatMessages(session.id);
         const messages = scanWindow > 0 && allMessages.length > scanWindow ? allMessages.slice(-scanWindow) : allMessages;
         for (const msg of messages) {
-            if (++processedMessages % 100 === 0) yield;
+            // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
@@ -448,7 +455,10 @@ function* assembleNativeTimeline(
     const allPosts = loadMomentPosts();
     const posts = momentWindow > 0 && allPosts.length > momentWindow ? allPosts.slice(0, momentWindow) : allPosts;
     for (const post of posts) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         if (!canCharacterSeeMomentPost(post, characterId)) continue;
         const isCharPost = post.authorId === characterId;
         const isUserPost = post.authorType === "user";
@@ -590,7 +600,10 @@ function* assembleNativeTimeline(
         charName,
     });
     for (const storyEntry of storyEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: storyEntry.id,
             sourceApp: "story",
@@ -652,7 +665,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const vnEntry of vnEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: vnEntry.id,
             sourceApp: "vn",
@@ -708,7 +724,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const gameEntry of gameEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: gameEntry.id,
             sourceApp: "game",
@@ -725,7 +744,10 @@ function* assembleNativeTimeline(
         && (!options?.afterTimestamp || entry.createdAt > options.afterTimestamp)
     );
     for (const diaryEntry of diaryEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: diaryEntry.id,
             sourceApp: "diary",
@@ -741,7 +763,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const noteWallEntry of noteWallEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: noteWallEntry.id,
             sourceApp: "diary",
@@ -762,7 +787,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const xiaohongshuEntry of xiaohongshuEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: xiaohongshuEntry.id,
             sourceApp: "xiaohongshu",
@@ -783,7 +811,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const checkPhoneEntry of checkPhoneEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         const rendered = renderCharacterMacro(renderUserNameMacro(checkPhoneEntry.content, userName), charName);
         entries.push({
             id: checkPhoneEntry.id,
@@ -805,7 +836,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const interviewEntry of interviewEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: interviewEntry.id,
             sourceApp: "interview_magazine",
@@ -826,7 +860,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const cocreateEntry of cocreateEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         entries.push({
             id: cocreateEntry.id,
             sourceApp: "cocreate",
@@ -848,7 +885,10 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
     });
     for (const customEntry of customAppEntries) {
-        if (++processedMessages % 100 === 0) yield;
+        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
         const label = customEntry.appLabel || customEntry.appName || "APP";
         entries.push({
             id: customEntry.id,
@@ -879,7 +919,10 @@ function* assembleNativeTimeline(
             if (facingEffectiveSettings(characterId, facingSettings, meeting).memory === false) continue;
             for (const turn of meeting.turns) {
                 if (turn.participantIds && !turn.participantIds.includes(characterId)) continue;
-                if (++processedMessages % 100 === 0) yield;
+                // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
+// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
+// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
+if (++processedMessages % 400 === 0) yield;
                 if (seen.has(turn.id) || (options?.afterTimestamp && turn.at <= options.afterTimestamp)) continue;
                 seen.add(turn.id);
                 const body = facingTurnText(turn);
@@ -902,9 +945,75 @@ export function loadNativeTimeline(...args: Parameters<typeof assembleNativeTime
     return step.value;
 }
 
+// 跨应用时间线扫描缓存。assembleNativeTimeline 要依次扫十几个应用模块，
+// 实测「扫描其它应用」每次稳定 700~1100ms——而用户在同一個聊天室里连续
+// 发消息时，其它应用的数据一个字节都没变。
+// 缓存键 = 角色 + 调用参数 + KV 内容写入版本 + 该角色「其它会话」的戳：
+// 任何其它应用写入数据，getKvContentWriteVersion() 立刻变化，缓存自动失效；
+// 当前正在聊的会话必须排除在键外，否则每发一句缓存键就变，命中率永远是 0。
+// 长期记忆总结（afterTimestamp）不参与缓存——它必须看到最新增量。
+const _timelineCache = new Map<string, { at: number; entries: NativeTimelineEntry[] }>();
+const _TIMELINE_CACHE_MAX = 2;
+const _TIMELINE_CACHE_TTL_MS = 60_000;
+
+function buildTimelineCacheKey(characterId: string, options: Parameters<typeof assembleNativeTimeline>[1]): string {
+    const excludeSessionId = options?.excludeChatSessionId ?? "";
+    // 只取该角色的其它会话：既保证当前会话变化不会让缓存失效，
+    // 也不会遍历全部会话拼接而吃掉收益。
+    const sessions = loadChatSessions();
+    const related = sessions.filter((s) =>
+        s.id !== excludeSessionId
+        && (s.contactId === characterId || s.participantIds?.includes(characterId))
+    );
+    const sessionStamp = related
+        .map((s) => `${s.id}:${s.lastMessageId ?? ""}:${s.updatedAt}`)
+        .join("|");
+    // 只列 assembleNativeTimeline 真实存在的 options 字段：
+    // includeNativeToolHistory 属于 prepareShortTermContext，写在这里会 TS 报错。
+    return [
+        characterId,
+        options?.afterTimestamp ?? "",
+        excludeSessionId,
+        options?.chatAccountId ?? "",
+        options?.excludeOfflineSessionId ?? "",
+        options?.excludeFacingMeetingId ?? "",
+        options?.includeDeleted ? "1" : "0",
+        getKvContentWriteVersion(),
+        sessionStamp,
+    ].join("|");
+}
+
 export async function loadNativeTimelineAsync(...args: Parameters<typeof assembleNativeTimeline>): Promise<NativeTimelineEntry[]> {
-    const signal = args[1]?.signal;
+    const options = args[1];
+    const signal = options?.signal;
     if (signal?.aborted) throw createAbortError("扫描已停止");
+
+    // 只在组装短期记忆时复用缓存（未传 afterTimestamp）；长期总结必须重扫。
+    if (!options?.afterTimestamp) {
+        const key = buildTimelineCacheKey(args[0], options);
+        const cached = _timelineCache.get(key);
+        if (cached && Date.now() - cached.at < _TIMELINE_CACHE_TTL_MS) {
+            return cached.entries.slice();
+        }
+        const iterator = assembleNativeTimeline(...args);
+        let step = iterator.next();
+        while (!step.done) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+            if (signal?.aborted) throw createAbortError("扫描已停止");
+            step = iterator.next();
+        }
+        const entries = step.value;
+        _timelineCache.set(key, { at: Date.now(), entries });
+        // 只保留最近两条：同角色在「聊天 / 工坊 / 其它 APP」之间来回切时
+        // 两份足够覆盖，又不会让内存无上限增长。
+        while (_timelineCache.size > _TIMELINE_CACHE_MAX) {
+            const oldest = _timelineCache.keys().next();
+            if (oldest.done) break;
+            _timelineCache.delete(oldest.value);
+        }
+        return entries.slice();
+    }
+
     const iterator = assembleNativeTimeline(...args);
     let step = iterator.next();
     while (!step.done) {

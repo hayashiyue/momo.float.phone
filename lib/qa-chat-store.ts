@@ -295,14 +295,35 @@ function makeId(): string {
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function openQaDb(): IDBOpenDBRequest {
-    const request = indexedDB.open(QA_DB_NAME, QA_DB_VERSION);
-    request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains(QA_STORE)) {
-            request.result.createObjectStore(QA_STORE);
-        }
-    };
-    return request;
+// 模块级单例连接：原实现每次 writeQaState 都 indexedDB.open() 重开一次，
+// 闪退重开时 IDB 队列拥堵，反复握手会把写盘拖到无限久。
+let _qaDbPromise: Promise<IDBDatabase> | null = null;
+
+function resetQaDbConnection(): void {
+    _qaDbPromise = null;
+}
+
+function openQaDbPromise(): Promise<IDBDatabase> {
+    if (_qaDbPromise) return _qaDbPromise;
+    _qaDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(QA_DB_NAME, QA_DB_VERSION);
+        request.onupgradeneeded = () => {
+            if (!request.result.objectStoreNames.contains(QA_STORE)) {
+                request.result.createObjectStore(QA_STORE);
+            }
+        };
+        request.onsuccess = () => {
+            const db = request.result;
+            db.onversionchange = () => db.close();
+            db.onclose = () => resetQaDbConnection();
+            resolve(db);
+        };
+        request.onerror = () => {
+            resetQaDbConnection();
+            reject(request.error);
+        };
+    });
+    return _qaDbPromise;
 }
 
 // skipUsage = true 时沿用上次的 contextUsage，跳过对整段上下文的全量字符求和。
@@ -327,24 +348,25 @@ const PERSIST_DEBOUNCE_MS = 400;
 function writeQaState(): Promise<void> {
     return new Promise<void>((resolve) => {
         if (typeof indexedDB === "undefined") { resolve(); return; }
-        try {
-            const request = openQaDb();
-            request.onsuccess = () => {
-                try {
-                    const db = request.result;
-                    const tx = db.transaction(QA_STORE, "readwrite");
-                    const state: PersistedState = { sessions, activeSessionId };
-                    tx.objectStore(QA_STORE).put(state, QA_STATE_KEY);
-                    tx.oncomplete = () => { db.close(); resolve(); };
-                    tx.onerror = () => { db.close(); resolve(); };
-                } catch {
-                    resolve();
-                }
-            };
-            request.onerror = () => resolve();
-        } catch {
+        openQaDbPromise().then(async (db) => {
+            try {
+                const tx = db.transaction(QA_STORE, "readwrite");
+                const state: PersistedState = { sessions, activeSessionId };
+                tx.objectStore(QA_STORE).put(state, QA_STATE_KEY);
+                await new Promise<void>((done) => {
+                    tx.oncomplete = () => done();
+                    tx.onerror = () => done();
+                    tx.onabort = () => done();
+                });
+            } catch {
+                // 写失败不抛：调用方都是 void 调用，抛出来只会变成未处理的 rejection
+            } finally {
+                resolve();
+            }
+        }).catch(() => {
+            resetQaDbConnection();
             resolve();
-        }
+        });
     });
 }
 
@@ -403,49 +425,34 @@ export async function hydrateQaChat(): Promise<void> {
             resolve();
             return;
         }
-        try {
-            const request = openQaDb();
-            request.onsuccess = () => {
-                try {
-                    const db = request.result;
-                    const tx = db.transaction(QA_STORE, "readonly");
-                    const get = tx.objectStore(QA_STORE).get(QA_STATE_KEY);
-                    get.onsuccess = () => {
-                        const state = get.result as PersistedState | undefined;
-                        if (state && Array.isArray(state.sessions)) {
-                            sessions = state.sessions.slice(0, MAX_SESSIONS);
-                            activeSessionId =
-                                state.activeSessionId && sessions.some((s) => s.id === state.activeSessionId)
-                                    ? state.activeSessionId
-                                    : (sessions[0]?.id ?? null);
-                        }
-                        hydrated = true;
-                        emit();
-                        db.close();
-                        resolve();
-                    };
-                    get.onerror = () => {
-                        hydrated = true;
-                        emit();
-                        db.close();
-                        resolve();
-                    };
-                } catch {
-                    hydrated = true;
-                    emit();
-                    resolve();
+        openQaDbPromise().then(async (db) => {
+            try {
+                const tx = db.transaction(QA_STORE, "readonly");
+                const get = tx.objectStore(QA_STORE).get(QA_STATE_KEY);
+                const state = await new Promise<PersistedState | undefined>((done) => {
+                    get.onsuccess = () => done(get.result as PersistedState | undefined);
+                    get.onerror = () => done(undefined);
+                });
+                if (state && Array.isArray(state.sessions)) {
+                    sessions = state.sessions.slice(0, MAX_SESSIONS);
+                    activeSessionId =
+                        state.activeSessionId && sessions.some((s) => s.id === state.activeSessionId)
+                            ? state.activeSessionId
+                            : (sessions[0]?.id ?? null);
                 }
-            };
-            request.onerror = () => {
+            } catch {
+                // 读失败按空态处理，不阻塞进入工坊
+            } finally {
                 hydrated = true;
                 emit();
                 resolve();
-            };
-        } catch {
+            }
+        }).catch(() => {
+            resetQaDbConnection();
             hydrated = true;
             emit();
             resolve();
-        }
+        });
     });
     return hydratePromise;
 }
@@ -678,6 +685,9 @@ export async function sendQaMessage(
         messages: trimQaMessages([...s.messages, ...(options?.silentUser ? [] : [userMsg]), assistantMsg]),
         context: [...sessionContext(s), { ...nextEntry, turn: assistantMsg.id }],
     }));
+    // 用户消息入列即刻落盘。上面 updateSession 走的是 400ms 防抖，若进程在这
+    // 400ms 内被 iOS 杀掉，刚发出去的话会连同气泡一起从界面和磁盘上消失。
+    void persistStateNow();
 
     isGenerating = true;
     const controller = new AbortController();
@@ -1046,6 +1056,10 @@ export async function sendQaMessage(
         } catch { /* 打点失败不影响主流程 */ }
         // 清掉挂起的尾随刷新：否则本轮结束后定时器会把旧 patch 再刷一次
         disposePaint();
+        // 收官立即落盘。上面那次 paintAssistant 明确传了 persist: false（避免把
+        // 数 MB 的整个 state 同步写一遍），若不在这里补一次立即写盘，整轮回复
+        // 就只存在于内存里——一旦闪退/杀后台，刚生成的内容会整条消失。
+        void persistStateNow();
         isGenerating = false;
         if (abortController === controller) abortController = null;
         emit();

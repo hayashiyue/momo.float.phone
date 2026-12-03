@@ -223,8 +223,13 @@ function preloadImageDataUrl(url: string): Promise<void> {
 async function prepareDesktopThemeForFirstPaint(): Promise<PreparedDesktopTheme> {
   const profile = readThemeProfile();
   const assetIds = collectFirstPaintThemeAssetIds(profile);
+  // 资产读取本身不设超时：getThemeAssetMap 现在是单事务按主键批量读，
+  // 正常只需几十毫秒。放行空 assets 会让首帧白底 + 默认图标，
+  // 比偶发偏慢更糟（红线 8）。
   const assets = assetIds.length ? await getThemeAssetMap(assetIds) : {};
-  await Promise.all(Object.values(assets).map(preloadImageDataUrl));
+  // 壁纸/图标预解码改为后台预热，不阻塞 setHydrated(true)。
+  // 原实现 await 整批解码，某张图在闪退重开瞬间解码挂起就让开屏箭头永远灰着。
+  void Promise.all(Object.values(assets).map(preloadImageDataUrl));
   return { profile, assets };
 }
 

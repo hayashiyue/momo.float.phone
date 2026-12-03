@@ -7,6 +7,19 @@ import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import { generateEmbedding, resolveEmbeddingModel, cosineSimilarity } from "./memory-embedding";
 import { estimateTokens } from "./token-counter";
 
+// 单条记忆的 token 数缓存：8200 条记忆每轮生成都要 estimateTokens 跑一遍全文正则，
+// 实测「查记忆」稳定 170~389ms。记忆条目对象在 memory-storage 的缓存里引用不变，
+// 用 WeakMap 缓存后第二次起 < 5ms，且不会阻止 GC 回收被删掉的记忆。
+const _memoryTokenMemo = new WeakMap<MemoryEntry, number>();
+
+function memoryTokenCost(entry: MemoryEntry): number {
+    const cached = _memoryTokenMemo.get(entry);
+    if (cached !== undefined) return cached;
+    const cost = estimateTokens(entry.content) + 4;
+    _memoryTokenMemo.set(entry, cost);
+    return cost;
+}
+
 /**
  * Retrieve relevant long-term memories for prompt injection.
  * Strategy:
@@ -29,7 +42,7 @@ export async function retrieveMemoriesForPrompt(
     const tokenCosts: number[] = new Array(longTermEntries.length);
     let totalTokens = 0;
     for (let i = 0; i < longTermEntries.length; i += 1) {
-        const cost = estimateTokens(longTermEntries[i].content) + 4;
+        const cost = memoryTokenCost(longTermEntries[i]);
         tokenCosts[i] = cost;
         totalTokens += cost;
     }
@@ -97,7 +110,7 @@ function fillByBudget(entries: MemoryEntry[], budget: number): MemoryEntry[] {
     const result: MemoryEntry[] = [];
     let used = 0;
     for (const entry of entries) {
-        const tokens = estimateTokens(entry.content) + 4;
+        const tokens = memoryTokenCost(entry);
         if (used + tokens > budget) break;
         result.push(entry);
         used += tokens;

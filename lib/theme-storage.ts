@@ -78,21 +78,61 @@ function runTransactionDone(transaction: IDBTransaction): Promise<void> {
   });
 }
 
+// 模块级单例连接。原实现每次读/写都 openThemeDb() 新开连接，而 getThemeAssetMap
+// 又是 Promise.all(ids.map(readAssetRecord))——开屏瞬间十几个独立 IDB 连接握手，
+// 闪退重开时 iOS 的 IDB 守护进程还在清理上个进程的事务锁，任意一次握手挂起
+// 就会让开屏箭头永远灰着。改成单例 + 断连自愈，握手次数从 N 降到 1。
+let _themeDbPromise: Promise<IDBDatabase | null> | null = null;
+
+function resetThemeDbConnection(): void {
+  _themeDbPromise = null;
+}
+
+/** 拿到可用连接；连接被 WebKit 静默关闭时置空重连一次 */
+async function withThemeDb<T>(action: (db: IDBDatabase) => Promise<T>): Promise<T | null> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const db = await openThemeDb();
+    if (!db) return null;
+    try {
+      return await action(db);
+    } catch {
+      // 连接失效：置空并重连一次。第二次仍失败就放弃，交由调用方走兜底。
+      resetThemeDbConnection();
+      if (attempt === 1) return null;
+    }
+  }
+  return null;
+}
+
 async function openThemeDb(): Promise<IDBDatabase | null> {
   if (!hasBrowserApi()) {
     return null;
   }
+  if (_themeDbPromise) return _themeDbPromise;
 
   // Open at >= THEME_DB_VERSION: a backup restore may have bumped the stored
   // version higher, and opening at a fixed lower version would throw a VersionError.
-  return openIndexedDbAtLeast(THEME_DB_NAME, THEME_DB_VERSION, (database) => {
+  _themeDbPromise = openIndexedDbAtLeast(THEME_DB_NAME, THEME_DB_VERSION, (database) => {
     if (!database.objectStoreNames.contains(THEME_ASSET_STORE)) {
       database.createObjectStore(THEME_ASSET_STORE, { keyPath: "id" });
     }
   }).then((database) => {
     database.onversionchange = () => database.close();
+    database.onclose = () => resetThemeDbConnection();
     return database;
-  }).catch(() => null);
+  }).catch(() => {
+    resetThemeDbConnection();
+    return null;
+  });
+  return _themeDbPromise;
+}
+
+/** 释放 WebKit Canvas 的 GPU 内存：不清零会把显存顶到 iOS Jetsam 红线 */
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  try {
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch { /* ignore */ }
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -167,6 +207,7 @@ async function normalizeRasterBlob(blob: Blob): Promise<Blob> {
       quality = Number((quality - 0.1).toFixed(2));
       encoded = await canvasToBlob(canvas, "image/jpeg", quality);
     }
+    releaseCanvas(canvas);
     return encoded;
   }
 
@@ -208,36 +249,36 @@ function createThemeAssetId(type: ThemeAssetType): string {
 }
 
 async function saveAssetRecord(record: ThemeAssetRecord): Promise<void> {
-  const database = await openThemeDb();
-  if (!database) {
-    throw new Error("无法打开本地图片存储");
-  }
-
-  try {
+  const failed = await withThemeDb(async (database) => {
     const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
-    const store = transaction.objectStore(THEME_ASSET_STORE);
-    store.put(record);
-    await runTransactionDone(transaction);
-  } finally {
-    database.close();
-  }
+    const done = runTransactionDone(transaction);
+    transaction.objectStore(THEME_ASSET_STORE).put(record);
+    await done;
+    return false;
+  });
+  if (failed === null) throw new Error("无法打开本地图片存储");
+}
+
+/** 单事务批量读：私改.md 第 13 条。原实现每个 id 单独开一次事务，
+ *  开屏十几个图标 + 壁纸 + 字体就是十几次 IPC 往返。 */
+async function readAssetRecordsBatch(ids: string[]): Promise<ThemeAssetRecord[]> {
+  if (ids.length === 0) return [];
+  const rows = await withThemeDb(async (database) => {
+    const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+    // 先挂 done 再发起 get：避免请求已完成而事务回调未挂导致的竞态
+    const done = runTransactionDone(transaction);
+    const results = await Promise.all(
+      ids.map((id) => runRequest(transaction.objectStore(THEME_ASSET_STORE).get(id)))
+    );
+    await done;
+    return results as (ThemeAssetRecord | undefined)[];
+  });
+  return (rows ?? []).filter((row): row is ThemeAssetRecord => Boolean(row));
 }
 
 async function readAssetRecord(id: string): Promise<ThemeAssetRecord | null> {
-  const database = await openThemeDb();
-  if (!database) {
-    return null;
-  }
-
-  try {
-    const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
-    const store = transaction.objectStore(THEME_ASSET_STORE);
-    const result = await runRequest(store.get(id));
-    await runTransactionDone(transaction);
-    return (result as ThemeAssetRecord | undefined) ?? null;
-  } finally {
-    database.close();
-  }
+  const rows = await readAssetRecordsBatch([id]);
+  return rows[0] ?? null;
 }
 
 export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
@@ -252,7 +293,7 @@ export async function getThemeAssetMap(ids: string[]): Promise<Record<string, st
   uniqueIds.forEach((id) => {
     if (/^(?:https?:|data:|blob:)/i.test(id)) map[id] = id;
   });
-  const rows = await Promise.all(storedIds.map((id) => readAssetRecord(id)));
+  const rows = await readAssetRecordsBatch(storedIds);
   rows.forEach((row) => {
     if (!row) {
       return;
@@ -264,8 +305,7 @@ export async function getThemeAssetMap(ids: string[]): Promise<Record<string, st
 
 export async function readThemeAssetRecords(ids: string[]): Promise<ThemeAssetRecord[]> {
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-  const rows = await Promise.all(uniqueIds.map((id) => readAssetRecord(id)));
-  return rows.filter((row): row is ThemeAssetRecord => Boolean(row));
+  return readAssetRecordsBatch(uniqueIds);
 }
 
 export async function writeThemeAssetRecords(records: ThemeAssetRecord[]): Promise<void> {
@@ -280,7 +320,15 @@ export async function writeThemeAssetRecords(records: ThemeAssetRecord[]): Promi
     });
   });
 
-  await Promise.all(Array.from(uniqueRecords.values()).map((record) => saveAssetRecord(record)));
+  if (uniqueRecords.size === 0) return;
+  await withThemeDb(async (database) => {
+    const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
+    const done = runTransactionDone(transaction);
+    for (const record of uniqueRecords.values()) {
+      transaction.objectStore(THEME_ASSET_STORE).put(record);
+    }
+    await done;
+  });
 }
 
 export async function deleteThemeAsset(id: string): Promise<void> {
@@ -290,17 +338,12 @@ export async function deleteThemeAsset(id: string): Promise<void> {
   if (themePresetUsesAsset(id)) {
     return;
   }
-  const database = await openThemeDb();
-  if (!database) {
-    return;
-  }
-  try {
+  await withThemeDb(async (database) => {
     const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
+    const done = runTransactionDone(transaction);
     transaction.objectStore(THEME_ASSET_STORE).delete(id);
-    await runTransactionDone(transaction);
-  } finally {
-    database.close();
-  }
+    await done;
+  });
 }
 
 export async function saveThemeAssetFromBlob(

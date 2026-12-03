@@ -1,10 +1,14 @@
-const CACHE_VERSION = "ai-phone-pwa-v17";
+const CACHE_VERSION = "ai-phone-pwa-v18";
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
 
+// "/manifest.json" 在本项目不存在（真实文件是 manifest.webmanifest）。
+// cache.addAll 只要有一项 404 就整批 reject，skipWaiting 永远执行不到，
+// 新 SW 装不上、旧版一直霸占页面——表现就是「刷新好几次才进新版本」。
+// 改成逐项 add + allSettled：单项失败不影响整体，skipWaiting 必然执行。
 const PRECACHE_URLS = [
   "/",
-  "/manifest.json",
+  "/manifest.webmanifest",
   "/icon-192.png",
   "/icon-512.png",
 ];
@@ -12,23 +16,27 @@ const PRECACHE_URLS = [
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(STATIC_CACHE)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then((cache) => Promise.allSettled(PRECACHE_URLS.map((url) => cache.add(url))))
       .then(() => self.skipWaiting())
   );
 });
 
 self.addEventListener("activate", (event) => {
+  // 顺序必须「先建立新的安全兜底，再清理旧的」：先删后拉的话，
+  // 网络失败时新旧桶会同时为空，根导航直接白屏（红线 9 / 教训 10）。
   event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys
-          .filter((key) => !key.startsWith(CACHE_VERSION))
-          .map((key) => caches.delete(key))
-      ))
-      // 刷新预缓存的 "/" 快照：它是离线导航的最终兜底，若停留在旧部署版本，
-      // 引用的旧 hash CSS/JS 已 404，会渲染出无样式页面（文字堆在左上角）。
-      .then(() => caches.open(STATIC_CACHE))
+    caches.open(STATIC_CACHE)
       .then((cache) => cache.add(new Request("/", { cache: "reload" })).catch(() => {}))
+      .then(() => caches.open(STATIC_CACHE).then((cache) => cache.match("/")))
+      .then((shell) => {
+        // 新桶里确实有 "/" 才清理旧桶；拿不到就保留旧桶等下次激活重试
+        if (!shell) return;
+        return caches.keys().then((keys) => Promise.all(
+          keys
+            .filter((key) => !key.startsWith(CACHE_VERSION))
+            .map((key) => caches.delete(key))
+        ));
+      })
       .then(() => self.clients.claim())
   );
 });
@@ -42,8 +50,25 @@ function isCacheableRequest(request) {
   return ["font", "image", "script", "style", "worker"].includes(request.destination);
 }
 
-async function networkFirst(request) {
+// 导航请求改成缓存优先：命中本地缓存立刻 0ms 返回，后台静默拉新版本写入缓存，
+// 下次打开即新。原实现先 await fetch 死等网络，国内握手黑洞时每次冷启动都要
+// 白屏等满网络超时——这正是「开头有一段白屏」的直接来源。
+async function networkFirst(request, event) {
   const cache = await caches.open(RUNTIME_CACHE);
+  const cached = await cache.match(request, { ignoreSearch: true });
+  if (cached) {
+    const refresh = fetch(request).then(async (response) => {
+      if (!response.ok) return;
+      try {
+        await cache.put(request, response.clone());
+        if (request.mode === "navigate" && new URL(request.url).pathname === "/") {
+          await (await caches.open(STATIC_CACHE)).put("/", response.clone());
+        }
+      } catch { /* 配额满不能把已返回的页面弄坏 */ }
+    }).catch(() => undefined);
+    if (event && typeof event.waitUntil === "function") event.waitUntil(refresh);
+    return cached;
+  }
   try {
     const response = await fetch(request);
     if (response.ok) {
@@ -54,8 +79,6 @@ async function networkFirst(request) {
     }
     return response;
   } catch (error) {
-    const cached = await cache.match(request);
-    if (cached) return cached;
     const fallback = await caches.match("/");
     if (fallback) return fallback;
     throw error;
@@ -179,7 +202,7 @@ self.addEventListener("notificationclick", (event) => {
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.mode === "navigate") {
-    event.respondWith(networkFirst(request));
+    event.respondWith(networkFirst(request, event));
     return;
   }
   if (isCacheableRequest(request)) {

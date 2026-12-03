@@ -813,10 +813,36 @@ export function compareChatMessages(a: ChatMessage, b: ChatMessage): number {
 let indexedMessages: ChatMessage[] | undefined;
 let indexedMessageCount = -1;
 const messagePositionsBySession = new Map<string, number[]>();
-// 会话排序结果缓存：位置索引重建后原实现每次调用仍要 .map().sort(compareChatMessages)
-// 全排一遍（一万条消息约 27 万次 new Date）。这里按 sessionId 缓存排好的结果，
-// 失效条件完全复用上方已有的「引用或长度变化」判断，无需在任何写函数里挂钩子。
-const _sortedSessionCache = new Map<string, ChatMessage[]>();
+// 会话排序结果缓存。存「排好序的下标」而不是消息对象数组，两个原因：
+//   1. 编辑 / 撤回 / 生图更新走的是 _messagesCache[idx] = {...} 原地替换，
+//      缓存对象数组会一直返回旧对象（界面不刷新）；
+//   2. 新消息落库时只需把下标追加进去，不必清空全库缓存重排——原实现每落
+//      一个气泡就 clear() 一次，一轮回复拆 8 个气泡就是 8 次全表重扫 + 重排。
+const _sortedPositionsBySession = new Map<string, number[]>();
+
+/**
+ * 新消息落库后的 O(1) 增量维护：同步追加 position 索引与排序下标。
+ * 只碰当前会话，绝不清空其它会话的缓存，也不改 indexedMessageCount
+ * （那会让 ensureMessagePositionsIndexed 误以为全表索引已最新，
+ *   而 position 桶里却没有这条新消息——新消息会从界面上凭空消失）。
+ */
+function appendMessageToIndexes(newMsg: ChatMessage, index: number): void {
+    const bucket = messagePositionsBySession.get(newMsg.sessionId);
+    if (bucket) bucket.push(index);
+    else messagePositionsBySession.set(newMsg.sessionId, [index]);
+
+    const positions = _sortedPositionsBySession.get(newMsg.sessionId);
+    if (!positions || positions.length === 0) return;
+    const lastIndex = positions[positions.length - 1];
+    const lastMessage = indexedMessages?.[lastIndex];
+    // 只有当新消息不小于该会话当前最大消息时才原地追加；否则说明顺序反常
+    // （导入历史、时钟偏差），直接放弃这份缓存，下次调用时按需重建。
+    if (lastMessage && compareChatMessages(lastMessage, newMsg) <= 0) {
+        positions.push(index);
+    } else {
+        _sortedPositionsBySession.delete(newMsg.sessionId);
+    }
+}
 
 /** 确保 messagePositionsBySession 与当前消息数组一致；索引只在引用或长度变化时重建一次 */
 function ensureMessagePositionsIndexed(): ChatMessage[] {
@@ -831,18 +857,20 @@ function ensureMessagePositionsIndexed(): ChatMessage[] {
         });
         indexedMessages = messages;
         indexedMessageCount = messages.length;
-        _sortedSessionCache.clear();
+        _sortedPositionsBySession.clear();
     }
     return messages;
 }
 
 function getSortedSessionMessages(sessionId: string): ChatMessage[] {
     const messages = ensureMessagePositionsIndexed();
-    const cached = _sortedSessionCache.get(sessionId);
-    if (cached) return cached.slice();
-    const sorted = (messagePositionsBySession.get(sessionId) || []).map(index => messages[index]).sort(compareChatMessages);
-    _sortedSessionCache.set(sessionId, sorted);
-    return sorted.slice();
+    const cachedPositions = _sortedPositionsBySession.get(sessionId);
+    if (cachedPositions) return cachedPositions.map(index => messages[index]);
+    const sorted = (messagePositionsBySession.get(sessionId) || [])
+        .slice()
+        .sort((a, b) => compareChatMessages(messages[a], messages[b]));
+    _sortedPositionsBySession.set(sessionId, sorted);
+    return sorted.map(index => messages[index]);
 }
 
 function getNextMessageOrder(sessionId: string): number {
@@ -1592,6 +1620,16 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
 
     _messagesCache.push(newMsg);
     rememberMessageOrder(newMsg);
+    // 增量维护索引：position 桶与排序下标同步追加，不清空全库缓存。
+    // 原实现每落一个气泡就让 ensureMessagePositionsIndexed 走一次全表重建
+    // （length 变了）+ clear() 全部会话的排序缓存——一轮回复拆 8 个气泡就是
+    // 8 次全表重扫 + 8 次重排上万条消息，发多了必闪退的隐形杀手。
+    if (indexedMessages === _messagesCache) {
+        appendMessageToIndexes(newMsg, _messagesCache.length - 1);
+        // position 桶与排序下标都已同步追加，计数也必须跟上——
+        // 否则 ensureMessagePositionsIndexed 仍会因长度不符而全表重扫。
+        indexedMessageCount = _messagesCache.length;
+    }
     dbPutMessage(newMsg);
     resolvePendingAvatarRecommendation(newMsg);
 
@@ -1653,6 +1691,10 @@ export function upsertImportedChatMessage(msg: ChatMessage): { message: ChatMess
 
     _messagesCache.push(newMsg);
     rememberMessageOrder(newMsg);
+    if (indexedMessages === _messagesCache) {
+        appendMessageToIndexes(newMsg, _messagesCache.length - 1);
+        indexedMessageCount = _messagesCache.length;
+    }
     dbPutMessage(newMsg);
 
     // 只有真正可能成为「最后一条可见消息」时才做全量预览刷新：
