@@ -954,7 +954,10 @@ export function loadNativeTimeline(...args: Parameters<typeof assembleNativeTime
 // 长期记忆总结（afterTimestamp）不参与缓存——它必须看到最新增量。
 const _timelineCache = new Map<string, { at: number; entries: NativeTimelineEntry[] }>();
 const _TIMELINE_CACHE_MAX = 2;
-const _TIMELINE_CACHE_TTL_MS = 60_000;
+// 60 秒太短：正常聊一轮（等 API 30~70 秒 + 拆气泡 + 看字打字）普遍 1.5~3 分钟，
+// 缓存永远在下一句之前就过期。缓存键里已含 KV 内容版本号，任何模块真写了数据
+// 都会立刻失效，所以这里只是「什么都没变时」的兜底时长，放宽到 5 分钟不影响实时性。
+const _TIMELINE_CACHE_TTL_MS = 300_000;
 
 function buildTimelineCacheKey(characterId: string, options: Parameters<typeof assembleNativeTimeline>[1]): string {
     const excludeSessionId = options?.excludeChatSessionId ?? "";

@@ -1657,14 +1657,32 @@ function PokeBubble({ msg, charName, userName }: { msg: ChatMessage; charName?: 
 // ── Sticker ─────────────────────────────
 
 // In-memory cache: assetId/name → resolved URL (survives re-renders, cleared on page reload)
+// 私改.md 第 17 条 / 红线 7：必须限容。表情包是 base64 dataURL，无上限缓存会把
+// iOS WebKit 的 JS 堆顶到 Jetsam 红线（切出聊天室点插件就闪退的其中一个来源）。
+// 用 Map 的插入序做 LRU：命中时先删再插，把它挪到队尾；超限时队首就是最久未用的那条。
+const STICKER_URL_CACHE_MAX = 80;
 const _stickerUrlCache = new Map<string, string>();
 
-/** Pre-populate sticker cache for a character. Call before rendering messages. */
-export async function prewarmStickerCache(characterId: string): Promise<void> {
+function putStickerCache(key: string, url: string): void {
+    if (_stickerUrlCache.has(key)) _stickerUrlCache.delete(key);
+    _stickerUrlCache.set(key, url);
+    while (_stickerUrlCache.size > STICKER_URL_CACHE_MAX) {
+        const oldest = _stickerUrlCache.keys().next();
+        if (oldest.done) break;
+        _stickerUrlCache.delete(oldest.value);
+    }
+}
+
+/**
+ * Pre-populate sticker cache for a character. Call before rendering messages.
+ * 私改.md 第 17 条：onlyNames 只预热当前可见消息里实际用到的那几个名字，
+ * 不传才预热整个图集。进大房间一次性读几百张 base64 会把堆直接顶穿。
+ */
+export async function prewarmStickerCache(characterId: string, onlyNames?: string[]): Promise<void> {
     const { resolveCustomStickerMap } = await import("@/lib/custom-sticker-storage");
-    const map = await resolveCustomStickerMap(characterId);
+    const map = await resolveCustomStickerMap(characterId, onlyNames);
     for (const [name, url] of Object.entries(map)) {
-        _stickerUrlCache.set(`${characterId}:${name}`, url);
+        putStickerCache(`${characterId}:${name}`, url);
     }
 }
 
@@ -1682,7 +1700,7 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
         const custom = findCustomStickerByName(characterId, label);
         if (!custom) return;
         if (custom.externalUrl) {
-            _stickerUrlCache.set(cacheKey, custom.externalUrl);
+            putStickerCache(cacheKey, custom.externalUrl);
             setResolvedUrl(custom.externalUrl);
             return;
         }
@@ -1694,7 +1712,7 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
         let cancelled = false;
         resolveCustomStickerUrl(custom.assetId).then(url => {
             if (!cancelled && url) {
-                _stickerUrlCache.set(cacheKey, url);
+                putStickerCache(cacheKey, url);
                 setResolvedUrl(url);
             }
         });
@@ -1709,6 +1727,7 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
                     src={imgUrl}
                     alt={label || "表情包"}
                     className="w-[120px] h-[120px] object-contain"
+                    decoding="async"
                     style={{ WebkitTouchCallout: 'none', userSelect: 'none', pointerEvents: 'none' }}
                 />
             </div>

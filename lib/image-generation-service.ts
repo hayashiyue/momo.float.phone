@@ -183,7 +183,10 @@ async function normalizeReferenceImageForEdit(
     } else {
       context.drawImage(image, 0, 0, width, height);
     }
-    const out = canvas.toDataURL("image/png");
+    // 导出 JPEG 而不是无损 PNG：单张参考图 PNG 是 1~3MB base64，服务端中转模式下
+    // 要经「浏览器 → Netlify → 生图 API」两次接力上传，光上传就吃掉十几秒。
+    // JPEG 0.9 同视觉质量下体积降到百 KB 级，参考图只用于认脸/认场景，画质足够。
+    const out = canvas.toDataURL("image/jpeg", 0.9);
     // 释放 WebKit Canvas 的 GPU 内存：多参考图轮次不清零会把显存顶到 Jetsam 红线
     canvas.width = 0;
     canvas.height = 0;

@@ -1586,7 +1586,19 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         hasMoreRef.current = nextHasMore;
         setHasMore(nextHasMore);
         setMessages(nextMessages);
-    }, [selectStoredMessageWindow]);
+        // 私改.md 第 17 条 / 红线 10：消息已经同步上屏，这里只做后台预热，
+        // 绝不用 await、绝不阻塞首屏。只预热这一屏里真实用到的表情包名字，
+        // 否则进大房间会把整个图集的 base64 一次性读进内存。
+        const usedStickerNames = new Set<string>();
+        for (const msg of nextMessages) {
+            if (msg.mediaType === "sticker" && msg.mediaData?.label) {
+                usedStickerNames.add(msg.mediaData.label);
+            }
+        }
+        if (usedStickerNames.size > 0 && character?.id) {
+            void prewarmStickerCache(character.id, [...usedStickerNames]);
+        }
+    }, [selectStoredMessageWindow, character?.id]);
 
     const syncMessagesFromStorage = useCallback(() => {
         applyStoredMessageWindow(loadChatMessages(session.id));

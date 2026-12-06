@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, type UIEvent } from "react";
 import { loadStickerPacksForCharacters, resolvePackStickerMap, type StickerPack } from "@/lib/custom-sticker-storage";
 import { BUILTIN_SCREEN_EFFECTS, loadBuiltinScreenEffectSettings } from "@/lib/chat-screen-effects";
 
@@ -135,10 +135,16 @@ interface StickerPanelProps {
     characterIds?: string[];
 }
 
+/** 表情包网格每次展示的张数：私改.md 第 18 条，按可见窗口分批，滚到底再追加。 */
+const STICKER_VISIBLE_STEP = 35;
+
 export function StickerPanel({ onSend, characterId, characterIds }: StickerPanelProps) {
     const [stickerPacks, setStickerPacks] = useState<StickerPack[]>([]);
     const [activePackId, setActivePackId] = useState<string | null>(null);
-    const [packUrlMap, setPackUrlMap] = useState<Record<string, string>>({});
+    // 两层结构：packId → stickerId → dataUrl。只保留当前激活图集那一层，
+    // 切换图集时整体替换，避免切过的每个图集 Base64 永久累加在内存里。
+    const [packUrlMap, setPackUrlMap] = useState<Record<string, Record<string, string>>>({});
+    const [visibleStickerLimit, setVisibleStickerLimit] = useState(STICKER_VISIBLE_STEP);
 
     useEffect(() => {
         const ids = characterIds && characterIds.length > 0 ? characterIds : characterId ? [characterId] : [];
@@ -148,24 +154,47 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
             setPackUrlMap({});
             return;
         }
-        let cancelled = false;
         const packs = loadStickerPacksForCharacters(ids).filter(pack => pack.stickers.length > 0);
         setStickerPacks(packs);
         setActivePackId(prev => (prev && packs.some(pack => pack.id === prev) ? prev : packs[0]?.id ?? null));
-        Promise.all(packs.map(async pack => [pack.id, await resolvePackStickerMap(pack)] as const)).then(entries => {
-            if (cancelled) return;
-            const next: Record<string, string> = {};
-            for (const [packId, map] of entries) {
-                for (const [name, url] of Object.entries(map)) {
-                    next[`${packId}:${name}`] = url;
-                }
-            }
-            setPackUrlMap(next);
-        });
-        return () => { cancelled = true; };
     }, [characterId, characterIds]);
 
+    // 必须先于下面两个 useEffect 声明：它们都直接引用 activePack，
+    // 声明放在后面会触发 TDZ（Block-scoped variable used before its declaration）。
     const activePack = stickerPacks.find(pack => pack.id === activePackId) ?? stickerPacks[0] ?? null;
+
+    // 私改.md 第 18 条：只加载当前激活图集，不一次性把全部图集的 base64 塞进内存。
+    // 图集多、表情多的时候，一次性 Promise.all 全部图集足以把 iOS 堆顶穿
+    // （切出聊天室点插件就闪退的来源之一）。
+    useEffect(() => {
+        if (!activePack) {
+            setPackUrlMap({});
+            return;
+        }
+        let cancelled = false;
+        resolvePackStickerMap(activePack).then(map => {
+            if (cancelled) return;
+            // 整体替换而不是合并：只保留当前激活图集，切走后旧图集的 Base64 立即释放
+            setPackUrlMap({ [activePack.id]: map });
+        });
+        return () => { cancelled = true; };
+    }, [activePack]);
+
+    // 切换图集时把可见窗口收回第一批，避免上一图集滚出来的大窗口带过来
+    useEffect(() => {
+        setVisibleStickerLimit(STICKER_VISIBLE_STEP);
+    }, [activePackId]);
+
+    // 距底 160px 内自动追加一批。必须判上限：iOS 触底回弹会连续触发 scroll，
+    // 不拦的话每次回弹都 +35 触发一次多余 setState。
+    const handleStickerScroll = (event: UIEvent<HTMLDivElement>) => {
+        if (!activePack || visibleStickerLimit >= activePack.stickers.length) return;
+        const el = event.currentTarget;
+        if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
+            setVisibleStickerLimit(current => current + STICKER_VISIBLE_STEP);
+        }
+    };
+
 
     return (
         <div className="h-[220px] flex flex-col">
@@ -183,14 +212,17 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
                     ))}
                 </div>
             )}
-            <div className="flex-1 overflow-auto p-2 grid grid-cols-5 gap-1 content-start hide-scrollbar">
+            <div
+                className="flex-1 overflow-auto p-2 grid grid-cols-5 gap-1 content-start hide-scrollbar"
+                onScroll={handleStickerScroll}
+            >
                 {!activePack && (
                     <div className="col-span-5 flex items-center justify-center text-[var(--c-text-muted)] ts-12 py-8">
                         暂无表情包，请在角色设置里上传或绑定。
                     </div>
                 )}
-                {activePack?.stickers.map(sticker => {
-                    const url = packUrlMap[`${activePack.id}:${sticker.name}`];
+                {activePack?.stickers.slice(0, visibleStickerLimit).map(sticker => {
+                    const url = packUrlMap[activePack.id]?.[sticker.id];
                     return (
                         <button
                             key={`${activePack.id}:${sticker.id}`}
@@ -200,7 +232,7 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
                         >
                             <div className="w-9 h-9 flex items-center justify-center shrink-0">
                                 {url ? (
-                                    <img src={url} alt={sticker.name} className="w-9 h-9 object-contain" />
+                                    <img src={url} alt={sticker.name} className="w-9 h-9 object-contain" decoding="async" />
                                 ) : (
                                     <span className="ts-9 text-[var(--c-text)] max-w-full truncate">{sticker.name}</span>
                                 )}

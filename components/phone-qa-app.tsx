@@ -1890,11 +1890,13 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
     return subscribePerfTraces(() => setTraces(getPerfTraces(channel)));
   }, [channel]);
 
-  const copyAll = () => {
-    navigator.clipboard?.writeText(formatPerfTracesForCopy(channel)).then(
+  // 复制按钮支持选条数：全部 20 条在手机上要滑很久，多数时候只想看最近几次。
+  const copyRanged = (limit: number | null) => {
+    const text = formatPerfTracesForCopy(channel, limit ?? undefined);
+    navigator.clipboard?.writeText(text).then(
       () => {
         setCopiedAll(true);
-        onNotice?.("已复制全部诊断");
+        onNotice?.(limit ? `已复制最近 ${limit} 条诊断` : "已复制全部诊断");
         window.setTimeout(() => setCopiedAll(false), 1800);
       },
       () => setCopiedAll(false),
@@ -1927,9 +1929,6 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
           <div className="qa-sheet-head-actions">
             {traces.length > 0 && (
               <>
-                <button type="button" className="qa-sheet-btn" onClick={copyAll}>
-                  {copiedAll ? "已复制" : "复制全部"}
-                </button>
                 <button
                   type="button"
                   className="qa-sheet-btn"
@@ -1973,6 +1972,23 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
               <p className="qa-sheet-note">
                 本地 = 手机自己准备提示词的耗时（这一段慢就是主线程被占满，按钮点不动、可能闪退）；API = 等模型返回的耗时（与手机无关）。点开单条可看完整账单并单独复制。
               </p>
+              {/* 复制条数：全部 20 条在手机上要滑很久，多数时候只想发最近几次 */}
+              <div className="qa-perf-copy-row">
+                <span className="qa-perf-copy-label">复制</span>
+                {traces.length >= 5 && (
+                  <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(5)}>
+                    最近 5 条
+                  </button>
+                )}
+                {traces.length >= 10 && (
+                  <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(10)}>
+                    最近 10 条
+                  </button>
+                )}
+                <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(null)}>
+                  {copiedAll ? "已复制" : `全部 ${traces.length} 条`}
+                </button>
+              </div>
               <div className="qa-log-list">
                 {traces.map((trace, index) => {
                   const key = traceKey(trace);

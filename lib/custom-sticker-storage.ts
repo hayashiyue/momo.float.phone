@@ -41,31 +41,54 @@ export interface StickerPack {
 type AssignmentMap = Record<string, string[]>;
 
 // ── localStorage helpers ──
+// 私改.md 第 17 条：图集索引与角色绑定都是纯 KV JSON，聊天室每条表情包消息都要读一次，
+// 没缓存就意味着每张气泡两次全量 JSON.parse。按 raw 字符串引用比对，命中直接返回上次结果。
+
+let _packsMemoRaw: string | null = null;
+let _packsMemoResult: StickerPack[] = [];
+let _assignMemoRaw: string | null = null;
+let _assignMemoResult: AssignmentMap = {};
 
 function readPacks(): StickerPack[] {
     if (typeof window === "undefined") return [];
     try {
         const raw = kvGet(PACKS_KEY);
-        return raw ? JSON.parse(raw) : [];
+        if (!raw) return [];
+        if (raw === _packsMemoRaw) return _packsMemoResult;
+        const parsed = raw ? JSON.parse(raw) : [];
+        _packsMemoRaw = raw;
+        _packsMemoResult = parsed;
+        return parsed;
     } catch { return []; }
 }
 
 function writePacks(packs: StickerPack[]): void {
     if (typeof window === "undefined") return;
-    kvSet(PACKS_KEY, JSON.stringify(packs));
+    const next = JSON.stringify(packs);
+    kvSet(PACKS_KEY, next);
+    _packsMemoRaw = next;
+    _packsMemoResult = packs;
 }
 
 function readAssignments(): AssignmentMap {
     if (typeof window === "undefined") return {};
     try {
         const raw = kvGet(ASSIGN_KEY);
-        return raw ? JSON.parse(raw) : {};
+        if (!raw) return {};
+        if (raw === _assignMemoRaw) return _assignMemoResult;
+        const parsed = raw ? JSON.parse(raw) : {};
+        _assignMemoRaw = raw;
+        _assignMemoResult = parsed;
+        return parsed;
     } catch { return {}; }
 }
 
 function writeAssignments(map: AssignmentMap): void {
     if (typeof window === "undefined") return;
-    kvSet(ASSIGN_KEY, JSON.stringify(map));
+    const next = JSON.stringify(map);
+    kvSet(ASSIGN_KEY, next);
+    _assignMemoRaw = next;
+    _assignMemoResult = map;
 }
 
 // ── Pack CRUD ──
@@ -314,9 +337,17 @@ export async function resolveCustomStickerUrl(assetId: string): Promise<string |
     return getThemeAssetDataUrl(assetId);
 }
 
-/** Resolve all custom sticker URLs for a character → { name: dataUrl }. */
-export async function resolveCustomStickerMap(characterId: string): Promise<Record<string, string>> {
-    const stickers = loadCustomStickers(characterId);
+/**
+ * Resolve custom sticker URLs for a character → { name: dataUrl }.
+ * onlyNames 传入时只解析这几个名字对应的图（进聊天室预热用），
+ * 在收集 assetIds 之前就过滤，避免为了 30 个名字把整本图集的 base64 全读进内存。
+ */
+export async function resolveCustomStickerMap(characterId: string, onlyNames?: string[]): Promise<Record<string, string>> {
+    const all = loadCustomStickers(characterId);
+    if (all.length === 0) return {};
+    const stickers = onlyNames
+        ? all.filter(s => onlyNames.includes(s.name))
+        : all;
     if (stickers.length === 0) return {};
     const assetIds = stickers.filter(s => s.assetId).map(s => s.assetId);
     const assetMap = assetIds.length > 0 ? await getThemeAssetMap(assetIds) : {};
@@ -331,7 +362,13 @@ export async function resolveCustomStickerMap(characterId: string): Promise<Reco
     return result;
 }
 
-/** Resolve all sticker URLs for a pack → { name: dataUrl }. */
+/**
+ * Resolve all sticker URLs for a pack → { stickerId: dataUrl }.
+ * 私改.md 第 25 条：key 必须是 sticker.id 而不是 name —— 同名表情（含空名）
+ * 用 name 做 key 会互相覆盖，界面上表现为「有名字但永远显示不出来」。
+ * 注意 resolveCustomStickerMap 仍以 name 为 key，因为 StickerBubble 是用
+ * 消息里的 [表情包:名字] 反查的，两者用途不同。
+ */
 export async function resolvePackStickerMap(pack: StickerPack): Promise<Record<string, string>> {
     if (pack.stickers.length === 0) return {};
     const assetIds = pack.stickers.filter(s => s.assetId).map(s => s.assetId);
@@ -339,9 +376,9 @@ export async function resolvePackStickerMap(pack: StickerPack): Promise<Record<s
     const result: Record<string, string> = {};
     for (const s of pack.stickers) {
         if (s.externalUrl) {
-            result[s.name] = s.externalUrl;
+            result[s.id] = s.externalUrl;
         } else if (assetMap[s.assetId]) {
-            result[s.name] = assetMap[s.assetId];
+            result[s.id] = assetMap[s.assetId];
         }
     }
     return result;

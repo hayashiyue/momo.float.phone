@@ -93,6 +93,36 @@ export async function retrieveCoreMemoriesForPrompt(
 
     // 5200 条全量排序。localeCompare 走完整本地化规则，比原始比较慢 1~2 个数量级；
     // 这里比较的是 ISO 时间戳字符串，字典序即时间序，直接用 > < 比较，语义完全等价。
+    // 排序结果按「数组引用 + 长度 + 首尾签名」缓存：记忆库没变动时直接复用，
+    // 否则每次生成都要对 5200 条重新全排（实测 150~530ms）。
+    const sorted = sortCoreEntriesCached(characterId, coreEntries);
+
+    return fillByBudget(sorted, config.coreMemoryTokenBudget);
+}
+
+/**
+ * 核心记忆排序结果缓存。
+ *
+ * 5200 条全量排序在每次生成时都要跑一遍，实测 150~530ms。记忆库在两次生成之间
+ * 通常完全没变（只有总结触发时才写），所以按「输入数组引用 + 长度 + 首尾条目签名」
+ * 做缓存：三者任一变化就重排，否则直接返回上次排好的数组。
+ *
+ * 不缓存 MemoryEntry 对象本身，只缓存排好序的引用数组，内存增量可忽略。
+ */
+let _coreSortCacheKey = "";
+let _coreSortCacheResult: MemoryEntry[] = [];
+
+function coreEntrySignature(entry: MemoryEntry): string {
+    return `${entry.id}:${entry.metadata?.active ? 1 : 0}:${entry.metadata?.eventDate ?? entry.updatedAt ?? entry.createdAt}`;
+}
+
+function sortCoreEntriesCached(characterId: string, coreEntries: MemoryEntry[]): MemoryEntry[] {
+    const head = coreEntries.length > 0 ? coreEntrySignature(coreEntries[0]) : "";
+    const tail = coreEntries.length > 0 ? coreEntrySignature(coreEntries[coreEntries.length - 1]) : "";
+    const key = `${characterId}|${coreEntries.length}|${head}|${tail}`;
+    if (key === _coreSortCacheKey && _coreSortCacheResult.length === coreEntries.length) {
+        return _coreSortCacheResult;
+    }
     const sorted = [...coreEntries].sort((a, b) => {
         const aActive = a.metadata?.active ? 1 : 0;
         const bActive = b.metadata?.active ? 1 : 0;
@@ -101,8 +131,9 @@ export async function retrieveCoreMemoriesForPrompt(
         const bDate = String(b.metadata?.eventDate ?? b.updatedAt ?? b.createdAt);
         return bDate > aDate ? 1 : bDate < aDate ? -1 : 0;
     });
-
-    return fillByBudget(sorted, config.coreMemoryTokenBudget);
+    _coreSortCacheKey = key;
+    _coreSortCacheResult = sorted;
+    return sorted;
 }
 
 /** Pick entries in order until token budget is exhausted. */

@@ -2329,3 +2329,22 @@
   opacity: 0.45;
   cursor: default;
 }
+
+/* ── 耗时诊断：复制条数行 ── */
+.qa-perf-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  flex-wrap: wrap;
+}
+.qa-perf-copy-label {
+  font-size: calc(11px * var(--app-text-scale, 1));
+  color: var(--qa-text-secondary);
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+.qa-perf-copy-row .qa-sheet-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}

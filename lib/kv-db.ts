@@ -298,6 +298,8 @@ export async function kvUpdatePersisted(key: string, update: (value: string | nu
         await kvDb.entries.put({ key, value });
         _cache.set(key, value);
     });
+    // 时间线缓存靠内容版本号失效：写入口漏调会让缓存一直读到旧数据
+    noteContentWrite(key);
 }
 
 export async function kvUpdatePersistedEntries(updates: Record<string, (value: string | null) => string>): Promise<void> {
@@ -310,5 +312,8 @@ export async function kvUpdatePersistedEntries(updates: Record<string, (value: s
         await kvDb.entries.bulkPut(pending);
         return pending;
     });
-    for (const { key, value } of entries) _cache.set(key, value);
+    for (const { key, value } of entries) {
+        _cache.set(key, value);
+        noteContentWrite(key);
+    }
 }
