@@ -2345,6 +2345,14 @@
   flex: 0 0 auto;
 }
 .qa-perf-copy-row .qa-sheet-btn {
+  /* .qa-sheet-btn 的基础样式带 flex: 1（给弹窗底部并排大按钮用的）。
+     这里只覆盖 flex-shrink 的话，flex-grow 仍是 1、flex-basis 仍是 0%，
+     记录不足 5 条时只剩「全部 N 条」一个按钮，就会被撑成整行宽。
+     必须显式 flex: 0 0 auto 才能按内容宽度排列。 */
+  flex: 0 0 auto;
+  width: auto;
+  padding: 5px 11px;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  border-radius: 8px;
   white-space: nowrap;
-  flex-shrink: 0;
 }

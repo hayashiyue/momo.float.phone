@@ -202,6 +202,18 @@ function isTimelineIrrelevantKey(key: string): boolean {
         || key.startsWith("ai_phone_perf_")
         || key.startsWith("ai_phone_push_")
         || key.startsWith("ai_phone_memory_counter")
+        // 记忆库的进度计数器与水位线：每轮生成结束都会写，但它们不参与
+        // assembleNativeTimeline 的任何输出。原先漏登记（名单里写的
+        // ai_phone_memory_counter 实际并不存在），导致每发一句消息就把刚建好的
+        // 时间线缓存作废，「扫描其它应用」因此从未命中过缓存。
+        || key.startsWith("ai_phone_mem_evt_count_")
+        || key.startsWith("ai_phone_mem_last_sum_")
+        || key.startsWith("ai_phone_mem_core_count_")
+        || key.startsWith("ai_phone_mem_last_core_sum_")
+        // 生成锁与模式标记：每次点生成/切线下模式都会写，同样不影响时间线内容。
+        || key.startsWith("chat-generating:")
+        || key.startsWith("chat-offline-mode:")
+        || key.startsWith("chat-theater-mode:")
         || key.startsWith("ai_phone_weixin_cloud_");
 }
 

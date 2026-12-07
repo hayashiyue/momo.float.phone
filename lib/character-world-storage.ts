@@ -210,19 +210,67 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
     return { groups: normalized, changed };
 }
 
+// 世界分组归一化结果缓存。normalizeGroups 每次都要遍历全部世界与全部成员，
+// 并对每个成员调一次 resolveUserIdentity；而朋友圈可见性判断链路
+// canCharacterSeeMomentPost → areCharactersInSameWorld → 两次
+// getCharacterWorldGroupId → loadCharacterWorldGroups，单条帖子就要触发十几到几十次。
+// 扫描 80 条帖子即上千次全量归一化——「扫描其它应用」500~800ms 的大头在这里，
+// 且与聊天房间条数无关、只与该角色所在世界的规模有关。
+// 键 = 原始 KV + 角色表签名 + 身份表签名：三者任一变化才重算。
+// 写路径（saveCharacterWorldGroups）一律走 map/filter 生成新对象，不会污染缓存数组。
+let _worldGroupsMemoKey = "";
+let _worldGroupsMemoResult: CharacterWorldGroup[] = [];
+
+function buildWorldGroupsMemoKey(
+    raw: string | null,
+    characters: Character[],
+    identities: Array<{ id?: string }>,
+): string {
+    return [
+        raw ?? "",
+        characters.length,
+        characters[0]?.id ?? "",
+        characters[characters.length - 1]?.id ?? "",
+        identities.length,
+        identities[0]?.id ?? "",
+        identities[identities.length - 1]?.id ?? "",
+    ].join("\u0000");
+}
+
 export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
+    const raw = kvGet(CHARACTER_WORLDS_KEY) ?? null;
     const characters = loadCharacters();
-    const { groups, changed } = normalizeGroups(parseGroups(kvGet(CHARACTER_WORLDS_KEY)), characters);
-    if (changed && isBrowser()) {
-        kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(groups));
+    const identities = loadUserIdentities();
+    const key = buildWorldGroupsMemoKey(raw, characters, identities);
+    if (key === _worldGroupsMemoKey && _worldGroupsMemoResult.length > 0) {
+        return _worldGroupsMemoResult;
     }
+    const { groups, changed } = normalizeGroups(parseGroups(raw), characters);
+    // 归一化后写回时要按「写回后的新 raw」重建缓存键：否则下次调用读到的是新字符串、
+    // 与旧键对不上，白白把整份归一化再跑一遍。
+    let nextKey = key;
+    if (changed && isBrowser()) {
+        const nextRaw = JSON.stringify(groups);
+        kvSet(CHARACTER_WORLDS_KEY, nextRaw);
+        nextKey = buildWorldGroupsMemoKey(nextRaw, characters, identities);
+    }
+    _worldGroupsMemoKey = nextKey;
+    _worldGroupsMemoResult = groups;
     return groups;
 }
 
 export function saveCharacterWorldGroups(groups: CharacterWorldGroup[]): void {
-    const { groups: normalized } = normalizeGroups(groups, loadCharacters());
+    const characters = loadCharacters();
+    const { groups: normalized } = normalizeGroups(groups, characters);
     if (!isBrowser()) return;
-    kvSet(CHARACTER_WORLDS_KEY, JSON.stringify(normalized));
+    const nextRaw = JSON.stringify(normalized);
+    kvSet(CHARACTER_WORLDS_KEY, nextRaw);
+    // 写侧同步刷新缓存：否则紧随其后的读取会因为「读到的 raw 变了」而必然未命中，
+    // 把整份 normalizeGroups 白跑一遍。写路径一律以 normalized 结果为准，
+    // 与 loadCharacterWorldGroups 写回时保存的内容完全一致。
+    const identities = loadUserIdentities();
+    _worldGroupsMemoKey = buildWorldGroupsMemoKey(nextRaw, characters, identities);
+    _worldGroupsMemoResult = normalized;
     dispatchUpdated();
 }
 

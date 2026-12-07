@@ -299,8 +299,16 @@ function smallJpegReusable(imageRef: string): boolean {
 
 export async function resolveCompressedImageDataUrl(imageRef: string): Promise<string | null> {
     if (isMediaStoreRef(imageRef)) {
+        // media-store:// 本身就是短字符串唯一 ID，直接拿它做 key 最省；
+        // 与 data:image/ 分支的「长度:头:尾」指纹格式不会冲突。
+        // 不缓存的话，这条分支每次都要从 IndexedDB 取 blob 再重新压缩。
+        const cachedRef = visionCacheGet(imageRef);
+        if (cachedRef !== null) return cachedRef;
         const result = await loadMediaBlob(imageRef);
-        return result ? readCompressedImageDataUrl(result.blob) : null;
+        if (!result) return null;
+        const compressedRef = await readCompressedImageDataUrl(result.blob);
+        visionCacheSet(imageRef, compressedRef);
+        return compressedRef;
     }
     if (imageRef.startsWith("data:image/")) {
         // 小体积 JPEG 直接复用：它本身已经够小，再压一次只会白做解码
@@ -324,23 +332,36 @@ type VisionImageResolveResult =
 
 async function resolveVisionImageRefForApi(imageRef: string): Promise<VisionImageResolveResult> {
     if (isMediaStoreRef(imageRef)) {
+        // 引用型图片同样必须走 _visionCache：否则每轮生成都要重新从 IndexedDB
+        // 取 blob、new Image 解码、Canvas 重编码一遍。历史里只要留着 1~2 张图，
+        // 连续两次生成就是两轮完整的图像解码，WebKit 图像内存当场贴顶。
+        const cachedRef = visionCacheGet(imageRef);
+        if (cachedRef !== null) return { url: cachedRef };
         const result = await loadMediaBlob(imageRef);
         if (!result) return { keep: true };
         if (isGifMimeType(result.mimeType) || isGifMimeType(result.blob.type)) {
             const staticDataUrl = await rasterizeImageBlobToJpegDataUrl(result.blob);
+            if (staticDataUrl) visionCacheSet(imageRef, staticDataUrl);
             return staticDataUrl ? { url: staticDataUrl } : { drop: true };
         }
-        return { url: await readCompressedImageDataUrl(result.blob) };
+        const compressedRef = await readCompressedImageDataUrl(result.blob);
+        visionCacheSet(imageRef, compressedRef);
+        return { url: compressedRef };
     }
 
     if (imageRef.startsWith("data:image/")) {
+        // 关键：非 GIF 必须先走 resolveCompressedImageDataUrl，绝不能先 dataUrlToBlob。
+        // dataUrlToBlob 内部要 atob 解码整串 base64 并分配 Uint8Array——几 MB 的图
+        // 每轮生成都白解码一次，即使缓存命中也不省。缓存命中时这里连 atob 都不做。
+        if (!isGifMimeType(getImageRefMimeType(imageRef))) {
+            const compressed = await resolveCompressedImageDataUrl(imageRef);
+            return { url: compressed ?? imageRef };
+        }
+        // GIF 要拍平成静帧，必须先拿到 blob 再走 canvas 重编码。
         const blob = dataUrlToBlob(imageRef);
         if (!blob) return { keep: true };
-        if (isGifMimeType(getImageRefMimeType(imageRef)) || isGifMimeType(blob.type)) {
-            const staticDataUrl = await rasterizeImageBlobToJpegDataUrl(blob);
-            return staticDataUrl ? { url: staticDataUrl } : { drop: true };
-        }
-        return { url: await readCompressedImageDataUrl(blob) };
+        const staticDataUrl = await rasterizeImageBlobToJpegDataUrl(blob);
+        return staticDataUrl ? { url: staticDataUrl } : { drop: true };
     }
 
     try {

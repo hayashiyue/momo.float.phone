@@ -1660,15 +1660,30 @@ function PokeBubble({ msg, charName, userName }: { msg: ChatMessage; charName?: 
 // 私改.md 第 17 条 / 红线 7：必须限容。表情包是 base64 dataURL，无上限缓存会把
 // iOS WebKit 的 JS 堆顶到 Jetsam 红线（切出聊天室点插件就闪退的其中一个来源）。
 // 用 Map 的插入序做 LRU：命中时先删再插，把它挪到队尾；超限时队首就是最久未用的那条。
-const STICKER_URL_CACHE_MAX = 80;
+// 80 条太小：一个图集就有十几二十张，几个图集切换几次缓存就被挤空，
+// 表现为「同一个表情有时秒开、有时要等 IDB」。
+// 但不能只提条数——普通表情压成 200px webp 每张约 10~20KB，
+// 而 GIF 是原样保留的（custom-sticker-storage 的 isAnimatedImageBlob 分支，
+// 单张上限 3MB，dataURL 还要再大约 1/3）。只按条数限容时，混几张 GIF 就能把堆顶穿。
+// 因此改为「条数 + 字节」双上限：条数兜住常规 webp 图集，字节兜住 GIF。
+const STICKER_URL_CACHE_MAX = 160;
+const STICKER_URL_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const _stickerUrlCache = new Map<string, string>();
+let _stickerUrlCacheBytes = 0;
 
 function putStickerCache(key: string, url: string): void {
-    if (_stickerUrlCache.has(key)) _stickerUrlCache.delete(key);
+    const previous = _stickerUrlCache.get(key);
+    if (previous !== undefined) {
+        _stickerUrlCacheBytes -= previous.length;
+        _stickerUrlCache.delete(key);
+    }
     _stickerUrlCache.set(key, url);
-    while (_stickerUrlCache.size > STICKER_URL_CACHE_MAX) {
+    _stickerUrlCacheBytes += url.length;
+    while (_stickerUrlCache.size > STICKER_URL_CACHE_MAX || _stickerUrlCacheBytes > STICKER_URL_CACHE_MAX_BYTES) {
         const oldest = _stickerUrlCache.keys().next();
         if (oldest.done) break;
+        const evicted = _stickerUrlCache.get(oldest.value);
+        if (evicted !== undefined) _stickerUrlCacheBytes -= evicted.length;
         _stickerUrlCache.delete(oldest.value);
     }
 }
@@ -1694,6 +1709,22 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
     const cacheKey = `${characterId || ""}:${label}`;
     const cachedUrl = d?.stickerUrl || _stickerUrlCache.get(cacheKey);
     const [resolvedUrl, setResolvedUrl] = useState<string | null>(cachedUrl || null);
+    // IDB 偶发繁忙、或连接被 WebKit 静默关闭后正在重建时，resolveCustomStickerUrl
+    // 会返回 null。原实现遇到 null 什么都不做，而下面 effect 的依赖里没有
+    // resolvedUrl，effect 不会重跑——气泡就永久停在「[表情包名]」文字兜底上，
+    // 直到组件重新挂载（滚动或切会话才恢复）。这里补一次延迟重试，
+    // 把「永久不出图」压成「最多慢 400ms」。
+    const [retryTick, setRetryTick] = useState(0);
+
+    // 切换表情（label / characterId 变化）时重置重试计数与已解析结果：
+    // 组件被复用时（列表虚拟化、同位置消息替换），上一个表情留下的 retryTick=1
+    // 会让新表情首次失败后不再重试；resolvedUrl 也可能仍是旧图。
+    useEffect(() => {
+        setRetryTick(0);
+        setResolvedUrl(d?.stickerUrl || _stickerUrlCache.get(cacheKey) || null);
+        // 只跟随 cacheKey 变化重置；stickerUrl 变化由下方主 effect 自行处理
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [cacheKey]);
 
     useEffect(() => {
         if (resolvedUrl || d?.stickerUrl || !label || !characterId) return;
@@ -1710,16 +1741,28 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
         if (cached) { setResolvedUrl(cached); return; }
         // Only hit IndexedDB once, then cache
         let cancelled = false;
-        resolveCustomStickerUrl(custom.assetId).then(url => {
-            if (!cancelled && url) {
+        let retryTimer: ReturnType<typeof setTimeout> | null = null;
+        resolveCustomStickerUrl(custom.assetId).catch(() => null).then(url => {
+            if (cancelled) return;
+            if (url) {
                 putStickerCache(cacheKey, url);
                 setResolvedUrl(url);
+                return;
+            }
+            // 只重试一次，避免 IDB 真的没有这条资源时无限打转
+            if (retryTick < 1) {
+                retryTimer = setTimeout(() => setRetryTick(tick => tick + 1), 400);
             }
         });
-        return () => { cancelled = true; };
-    }, [label, characterId, d?.stickerUrl]);
+        return () => {
+            cancelled = true;
+            if (retryTimer) clearTimeout(retryTimer);
+        };
+    }, [label, characterId, d?.stickerUrl, retryTick]);
 
-    const imgUrl = d?.stickerUrl || resolvedUrl;
+    // 渲染期实时读缓存：prewarmStickerCache 可能在组件挂载之后才完成，
+    // 只认 useState 初值会一直显示兜底文字。
+    const imgUrl = d?.stickerUrl || resolvedUrl || _stickerUrlCache.get(cacheKey) || null;
     if (imgUrl) {
         return (
             <div className="chat-sticker chat-sticker-image sticker-bounce p-1">

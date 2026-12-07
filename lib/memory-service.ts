@@ -109,8 +109,11 @@ export async function retrieveCoreMemoriesForPrompt(
  *
  * 不缓存 MemoryEntry 对象本身，只缓存排好序的引用数组，内存增量可忽略。
  */
-let _coreSortCacheKey = "";
-let _coreSortCacheResult: MemoryEntry[] = [];
+// 按角色分槽：原先是全局单槽（一组 key + 一份结果），在几个角色之间来回切时
+// 每次都必然未命中，5200 条核心记忆重排一遍（实测 150~530ms）。
+// 上限 6 个角色，超出按插入序淘汰最旧的。
+const _CORE_SORT_CACHE_MAX = 6;
+const _coreSortCache = new Map<string, { key: string; result: MemoryEntry[] }>();
 
 function coreEntrySignature(entry: MemoryEntry): string {
     return `${entry.id}:${entry.metadata?.active ? 1 : 0}:${entry.metadata?.eventDate ?? entry.updatedAt ?? entry.createdAt}`;
@@ -120,8 +123,12 @@ function sortCoreEntriesCached(characterId: string, coreEntries: MemoryEntry[]):
     const head = coreEntries.length > 0 ? coreEntrySignature(coreEntries[0]) : "";
     const tail = coreEntries.length > 0 ? coreEntrySignature(coreEntries[coreEntries.length - 1]) : "";
     const key = `${characterId}|${coreEntries.length}|${head}|${tail}`;
-    if (key === _coreSortCacheKey && _coreSortCacheResult.length === coreEntries.length) {
-        return _coreSortCacheResult;
+    const cachedSlot = _coreSortCache.get(characterId);
+    if (cachedSlot && cachedSlot.key === key && cachedSlot.result.length === coreEntries.length) {
+        // 命中即刷新 LRU 位置（Map 的 set 不改变已有键的插入序）
+        _coreSortCache.delete(characterId);
+        _coreSortCache.set(characterId, cachedSlot);
+        return cachedSlot.result;
     }
     const sorted = [...coreEntries].sort((a, b) => {
         const aActive = a.metadata?.active ? 1 : 0;
@@ -131,8 +138,13 @@ function sortCoreEntriesCached(characterId: string, coreEntries: MemoryEntry[]):
         const bDate = String(b.metadata?.eventDate ?? b.updatedAt ?? b.createdAt);
         return bDate > aDate ? 1 : bDate < aDate ? -1 : 0;
     });
-    _coreSortCacheKey = key;
-    _coreSortCacheResult = sorted;
+    _coreSortCache.delete(characterId);
+    _coreSortCache.set(characterId, { key, result: sorted });
+    while (_coreSortCache.size > _CORE_SORT_CACHE_MAX) {
+        const oldest = _coreSortCache.keys().next();
+        if (oldest.done) break;
+        _coreSortCache.delete(oldest.value);
+    }
     return sorted;
 }
 

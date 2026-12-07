@@ -953,7 +953,9 @@ export function loadNativeTimeline(...args: Parameters<typeof assembleNativeTime
 // 当前正在聊的会话必须排除在键外，否则每发一句缓存键就变，命中率永远是 0。
 // 长期记忆总结（afterTimestamp）不参与缓存——它必须看到最新增量。
 const _timelineCache = new Map<string, { at: number; entries: NativeTimelineEntry[] }>();
-const _TIMELINE_CACHE_MAX = 2;
+// 4 条：同一角色在「聊天室 / 工坊 / 其它 APP / 另一会话」之间来回切时，
+// 2 条会被互相挤掉，命中率归零。
+const _TIMELINE_CACHE_MAX = 4;
 // 60 秒太短：正常聊一轮（等 API 30~70 秒 + 拆气泡 + 看字打字）普遍 1.5~3 分钟，
 // 缓存永远在下一句之前就过期。缓存键里已含 KV 内容版本号，任何模块真写了数据
 // 都会立刻失效，所以这里只是「什么都没变时」的兜底时长，放宽到 5 分钟不影响实时性。
@@ -996,6 +998,10 @@ export async function loadNativeTimelineAsync(...args: Parameters<typeof assembl
         const key = buildTimelineCacheKey(args[0], options);
         const cached = _timelineCache.get(key);
         if (cached && Date.now() - cached.at < _TIMELINE_CACHE_TTL_MS) {
+            // 命中即刷新 LRU 位置：Map 的 set 对已存在的键不会改变插入顺序，
+            // 不先 delete 的话「刚用过的条目」仍停在队首，下一轮淘汰会把它当最旧的删掉。
+            _timelineCache.delete(key);
+            _timelineCache.set(key, cached);
             return cached.entries.slice();
         }
         const iterator = assembleNativeTimeline(...args);
@@ -1006,6 +1012,8 @@ export async function loadNativeTimelineAsync(...args: Parameters<typeof assembl
             step = iterator.next();
         }
         const entries = step.value;
+        // 同上：先删再插，保证新写入的条目位于队尾（最新）。
+        _timelineCache.delete(key);
         _timelineCache.set(key, { at: Date.now(), entries });
         // 只保留最近两条：同角色在「聊天 / 工坊 / 其它 APP」之间来回切时
         // 两份足够覆盖，又不会让内存无上限增长。
