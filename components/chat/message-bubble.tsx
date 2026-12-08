@@ -1666,8 +1666,11 @@ function PokeBubble({ msg, charName, userName }: { msg: ChatMessage; charName?: 
 // 而 GIF 是原样保留的（custom-sticker-storage 的 isAnimatedImageBlob 分支，
 // 单张上限 3MB，dataURL 还要再大约 1/3）。只按条数限容时，混几张 GIF 就能把堆顶穿。
 // 因此改为「条数 + 字节」双上限：条数兜住常规 webp 图集，字节兜住 GIF。
-const STICKER_URL_CACHE_MAX = 160;
-const STICKER_URL_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+// 条数与字节必须同时约束：普通表情压成 200px webp 每张约 10~20KB，80 张约 1~1.6MB，
+// 可覆盖 4~5 个图集；而 GIF 是原样保留的（custom-sticker-storage 的 isAnimatedImageBlob 分支，
+// 单张上限 3MB，dataURL 还要再大约 1/3），只按条数限容时混几张 GIF 就能把堆顶穿。
+const STICKER_URL_CACHE_MAX = 80;
+const STICKER_URL_CACHE_MAX_BYTES = Math.round(2.5 * 1024 * 1024);
 const _stickerUrlCache = new Map<string, string>();
 let _stickerUrlCacheBytes = 0;
 
@@ -1719,7 +1722,12 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
     // 切换表情（label / characterId 变化）时重置重试计数与已解析结果：
     // 组件被复用时（列表虚拟化、同位置消息替换），上一个表情留下的 retryTick=1
     // 会让新表情首次失败后不再重试；resolvedUrl 也可能仍是旧图。
+    // 用 ref 记录上一次的 cacheKey，只在真正变化时才重置——挂载首帧不触发额外 setState，
+    // 避免整屏表情包气泡集体重渲染一轮。
+    const lastCacheKeyRef = useRef(cacheKey);
     useEffect(() => {
+        if (lastCacheKeyRef.current === cacheKey) return;
+        lastCacheKeyRef.current = cacheKey;
         setRetryTick(0);
         setResolvedUrl(d?.stickerUrl || _stickerUrlCache.get(cacheKey) || null);
         // 只跟随 cacheKey 变化重置；stickerUrl 变化由下方主 effect 自行处理
@@ -1758,7 +1766,9 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
             cancelled = true;
             if (retryTimer) clearTimeout(retryTimer);
         };
-    }, [label, characterId, d?.stickerUrl, retryTick]);
+        // resolvedUrl 必须进依赖：切换表情时上面的 effect 会把它重置为 null，
+        // 若这里不跟随重跑，新表情就永远不会去 IndexedDB 拉图、永久停在文字兜底。
+    }, [label, characterId, d?.stickerUrl, retryTick, resolvedUrl]);
 
     // 渲染期实时读缓存：prewarmStickerCache 可能在组件挂载之后才完成，
     // 只认 useState 初值会一直显示兜底文字。

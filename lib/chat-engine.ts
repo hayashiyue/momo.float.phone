@@ -263,7 +263,8 @@ async function fetchRemoteImageBlob(url: string): Promise<Blob | null> {
 // （atob + new Image + Canvas），多图叠加直接触发 iOS Jetsam 闪退。
 // key 用「长度:头128字符:尾96字符」指纹而不是超长 data URL 整串，命中即可跳过解码。
 const _visionCache = new Map<string, string>();
-const _visionCacheMax = 12;
+// 识图上限 1~2 张，4 条足以覆盖本轮与上轮两张图及其压缩结果。
+const _visionCacheMax = 4;
 /** 小于该体积的 data:image/jpeg 直接复用，跳过重复解码 */
 const SMALL_JPEG_REUSE_LIMIT = 180 * 1024;
 
@@ -2414,7 +2415,9 @@ export async function generateOfflineChatCompletion(
         });
         rawOutput = streamResult.content;
     } else {
-        rawOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, requestOptions);
+        // 底层走流式保活：iOS Safari 对迟迟收不到任何响应数据的非流式请求约 60 秒强制断开
+        // （表现就是 TypeError: Load failed）。这里只改传输方式，界面仍是收齐后整段显示。
+        rawOutput = await sendLLMRequestPreferStream(config, preset, llmMessages, regexes, meta, requestOptions);
     }
     // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入记录/提示词
     rawOutput = stripPresetTexts(rawOutput, preset);
@@ -3157,7 +3160,8 @@ async function generateChatCompletionCore(
                 });
                 filteredOutput = streamResult.content;
             } else {
-                filteredOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, {
+                // 同上：非流式分支改走流式保活，避免长生成被 iOS 60 秒断连。
+                filteredOutput = await sendLLMRequestPreferStream(config, preset, llmMessages, regexes, meta, {
                     appId: options?.appId ?? "chat",
                     appTags: requestAppTags,
                     followUpCount: options?.followUpCount,
@@ -3391,7 +3395,8 @@ async function generateChatCompletionCore(
                         });
                         finalOutput = streamFinal.content;
                     } else {
-                        finalOutput = await sendLLMRequest(config, preset, llmMessages, regexes, meta, {
+                        // 同上：最后一轮同样改走流式保活。
+                        finalOutput = await sendLLMRequestPreferStream(config, preset, llmMessages, regexes, meta, {
                             appId: options?.appId ?? "chat",
                             appTags: requestAppTags,
                             followUpCount: options?.followUpCount,

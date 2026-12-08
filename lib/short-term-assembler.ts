@@ -225,10 +225,8 @@ function* assembleNativeTimeline(
         const allMessages = loadChatMessages(gs.id);
         const messages = scanWindow > 0 && allMessages.length > scanWindow ? allMessages.slice(-scanWindow) : allMessages;
         for (const msg of messages) {
-            // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+            // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
@@ -324,10 +322,8 @@ if (++processedMessages % 400 === 0) yield;
         const allMessages = loadChatMessages(session.id);
         const messages = scanWindow > 0 && allMessages.length > scanWindow ? allMessages.slice(-scanWindow) : allMessages;
         for (const msg of messages) {
-            // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+            // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
             if (msg.isRetracted) continue;
             if (isPromptHiddenChatMessage(msg)) continue;
             if (options?.afterTimestamp && msg.createdAt <= options.afterTimestamp) continue;
@@ -455,10 +451,8 @@ if (++processedMessages % 400 === 0) yield;
     const allPosts = loadMomentPosts();
     const posts = momentWindow > 0 && allPosts.length > momentWindow ? allPosts.slice(0, momentWindow) : allPosts;
     for (const post of posts) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         if (!canCharacterSeeMomentPost(post, characterId)) continue;
         const isCharPost = post.authorId === characterId;
         const isUserPost = post.authorType === "user";
@@ -600,10 +594,8 @@ if (++processedMessages % 400 === 0) yield;
         charName,
     });
     for (const storyEntry of storyEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: storyEntry.id,
             sourceApp: "story",
@@ -665,10 +657,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const vnEntry of vnEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: vnEntry.id,
             sourceApp: "vn",
@@ -724,10 +714,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const gameEntry of gameEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: gameEntry.id,
             sourceApp: "game",
@@ -744,10 +732,8 @@ if (++processedMessages % 400 === 0) yield;
         && (!options?.afterTimestamp || entry.createdAt > options.afterTimestamp)
     );
     for (const diaryEntry of diaryEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: diaryEntry.id,
             sourceApp: "diary",
@@ -763,10 +749,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const noteWallEntry of noteWallEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: noteWallEntry.id,
             sourceApp: "diary",
@@ -787,10 +771,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const xiaohongshuEntry of xiaohongshuEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: xiaohongshuEntry.id,
             sourceApp: "xiaohongshu",
@@ -811,10 +793,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const checkPhoneEntry of checkPhoneEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         const rendered = renderCharacterMacro(renderUserNameMacro(checkPhoneEntry.content, userName), charName);
         entries.push({
             id: checkPhoneEntry.id,
@@ -836,10 +816,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const interviewEntry of interviewEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: interviewEntry.id,
             sourceApp: "interview_magazine",
@@ -860,10 +838,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const cocreateEntry of cocreateEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         entries.push({
             id: cocreateEntry.id,
             sourceApp: "cocreate",
@@ -885,10 +861,8 @@ if (++processedMessages % 400 === 0) yield;
         afterTimestamp: options?.afterTimestamp,
     });
     for (const customEntry of customAppEntries) {
-        // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+        // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
         const label = customEntry.appLabel || customEntry.appName || "APP";
         entries.push({
             id: customEntry.id,
@@ -919,10 +893,8 @@ if (++processedMessages % 400 === 0) yield;
             if (facingEffectiveSettings(characterId, facingSettings, meeting).memory === false) continue;
             for (const turn of meeting.turns) {
                 if (turn.participantIds && !turn.participantIds.includes(characterId)) continue;
-                // 每 400 条让一帧。原实现 % 100——iOS 上每次 setTimeout(0) 的宏任务切换
-// 本身就要 4~15ms，扫几千条时纯调度开销就占掉几百毫秒。
-// 400 仍远小于红线 13 的「避免把生成切成断续卡顿」下限。
-if (++processedMessages % 400 === 0) yield;
+                // 每 100 条让一帧（红线 31：间隔不得大于 100）
+        if (++processedMessages % 100 === 0) yield;
                 if (seen.has(turn.id) || (options?.afterTimestamp && turn.at <= options.afterTimestamp)) continue;
                 seen.add(turn.id);
                 const body = facingTurnText(turn);

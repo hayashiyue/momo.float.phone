@@ -876,6 +876,18 @@ export function PhoneQaApp({ onClose, onNotice }: PhoneQaAppProps) {
     refreshComposerMeta();
   }, [refreshComposerMeta]);
 
+  // 闪退重开时 iOS 的 IDB 守护进程常还在清理上个进程的事务锁，水合可能失败一次。
+  // 失败不锁死 hydrated，这里在回到前台时补一次重试，避免不退 App 就一直空屏。
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (getQaChatSnapshot().hydrated) return;
+      void hydrateQaChat();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
+
   // 切会话时把挂载条数收回首屏量，否则上一个会话展开过的量会带过来
   useEffect(() => {
     setVisibleMsgLimit(QA_INITIAL_VISIBLE_MESSAGES);
@@ -1882,6 +1894,10 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
+  // 复制条数：默认 2 条（多数时候只想发最近一两次）。下拉可选 1~N，
+  // 避免固定 5 / 10 / 全部 三档在记录少时排版忽长忽短。
+  const [copyCount, setCopyCount] = useState(2);
+  const effectiveCopyCount = Math.min(Math.max(1, copyCount), Math.max(1, traces.length));
 
   useEffect(() => {
     // 用订阅而不是轮询：弹窗开着时若正好有一次生成结束，记录会立刻出现在列表里，
@@ -1972,22 +1988,29 @@ function QaPerfTraceSheet({ onClose, onNotice }: { onClose: () => void; onNotice
               <p className="qa-sheet-note">
                 本地 = 手机自己准备提示词的耗时（这一段慢就是主线程被占满，按钮点不动、可能闪退）；API = 等模型返回的耗时（与手机无关）。点开单条可看完整账单并单独复制。
               </p>
-              {/* 复制条数：全部 20 条在手机上要滑很久，多数时候只想发最近几次 */}
+              {/* 复制条数：全部记录在手机上要滑很久，多数时候只想发最近几次。
+                  用紧凑下拉替代固定 5 / 10 / 全部 三档，任意条数都能一次选中。 */}
               <div className="qa-perf-copy-row">
-                <span className="qa-perf-copy-label">复制</span>
-                {traces.length >= 5 && (
-                  <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(5)}>
-                    最近 5 条
-                  </button>
-                )}
-                {traces.length >= 10 && (
-                  <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(10)}>
-                    最近 10 条
-                  </button>
-                )}
-                <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(null)}>
-                  {copiedAll ? "已复制" : `全部 ${traces.length} 条`}
+                <span className="qa-perf-copy-label">最近</span>
+                <select
+                  className="qa-perf-copy-select"
+                  value={effectiveCopyCount}
+                  onChange={(e) => setCopyCount(Number(e.target.value))}
+                  aria-label="选择复制最近几条"
+                >
+                  {Array.from({ length: Math.max(1, traces.length) }, (_, i) => i + 1).map((n) => (
+                    <option key={n} value={n}>{n}</option>
+                  ))}
+                </select>
+                <span className="qa-perf-copy-label">条</span>
+                <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(effectiveCopyCount)}>
+                  {copiedAll ? "已复制" : "复制"}
                 </button>
+                {traces.length > 1 && (
+                  <button type="button" className="qa-sheet-btn" onClick={() => copyRanged(null)}>
+                    全部
+                  </button>
+                )}
               </div>
               <div className="qa-log-list">
                 {traces.map((trace, index) => {

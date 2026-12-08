@@ -218,16 +218,19 @@ function normalizeGroups(groups: CharacterWorldGroup[], characters: Character[])
 // 且与聊天房间条数无关、只与该角色所在世界的规模有关。
 // 键 = 原始 KV + 角色表签名 + 身份表签名：三者任一变化才重算。
 // 写路径（saveCharacterWorldGroups）一律走 map/filter 生成新对象，不会污染缓存数组。
-let _worldGroupsMemoKey = "";
+// 缓存键分两段：raw 单独存引用做 === 比较，其余签名才拼接。
+// 不能把 raw 拼进字符串——那会在每次调用时分配一个与整份世界表等长的新字符串，
+// 而本函数在启动后会被高频调用，结果是持续的字符串分配与 GC 压力。
+// kvGet 返回的是同一个字符串引用，=== 比指针零分配。
+let _worldGroupsMemoRaw: string | null = null;
+let _worldGroupsMemoCharsKey = "";
 let _worldGroupsMemoResult: CharacterWorldGroup[] = [];
 
-function buildWorldGroupsMemoKey(
-    raw: string | null,
+function buildWorldGroupsCharsKey(
     characters: Character[],
     identities: Array<{ id?: string }>,
 ): string {
     return [
-        raw ?? "",
         characters.length,
         characters[0]?.id ?? "",
         characters[characters.length - 1]?.id ?? "",
@@ -241,20 +244,20 @@ export function loadCharacterWorldGroups(): CharacterWorldGroup[] {
     const raw = kvGet(CHARACTER_WORLDS_KEY) ?? null;
     const characters = loadCharacters();
     const identities = loadUserIdentities();
-    const key = buildWorldGroupsMemoKey(raw, characters, identities);
-    if (key === _worldGroupsMemoKey && _worldGroupsMemoResult.length > 0) {
+    const charsKey = buildWorldGroupsCharsKey(characters, identities);
+    if (raw === _worldGroupsMemoRaw && charsKey === _worldGroupsMemoCharsKey && _worldGroupsMemoResult.length > 0) {
         return _worldGroupsMemoResult;
     }
     const { groups, changed } = normalizeGroups(parseGroups(raw), characters);
     // 归一化后写回时要按「写回后的新 raw」重建缓存键：否则下次调用读到的是新字符串、
     // 与旧键对不上，白白把整份归一化再跑一遍。
-    let nextKey = key;
+    let nextRaw = raw;
     if (changed && isBrowser()) {
-        const nextRaw = JSON.stringify(groups);
+        nextRaw = JSON.stringify(groups);
         kvSet(CHARACTER_WORLDS_KEY, nextRaw);
-        nextKey = buildWorldGroupsMemoKey(nextRaw, characters, identities);
     }
-    _worldGroupsMemoKey = nextKey;
+    _worldGroupsMemoRaw = nextRaw;
+    _worldGroupsMemoCharsKey = charsKey;
     _worldGroupsMemoResult = groups;
     return groups;
 }
@@ -269,7 +272,8 @@ export function saveCharacterWorldGroups(groups: CharacterWorldGroup[]): void {
     // 把整份 normalizeGroups 白跑一遍。写路径一律以 normalized 结果为准，
     // 与 loadCharacterWorldGroups 写回时保存的内容完全一致。
     const identities = loadUserIdentities();
-    _worldGroupsMemoKey = buildWorldGroupsMemoKey(nextRaw, characters, identities);
+    _worldGroupsMemoRaw = nextRaw;
+    _worldGroupsMemoCharsKey = buildWorldGroupsCharsKey(characters, identities);
     _worldGroupsMemoResult = normalized;
     dispatchUpdated();
 }

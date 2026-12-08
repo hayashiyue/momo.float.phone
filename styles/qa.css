@@ -2344,6 +2344,28 @@
   font-weight: 700;
   flex: 0 0 auto;
 }
+.qa-perf-copy-select {
+  /* 条数选择：必须显式 flex: 0 0 auto，否则会被 .qa-sheet-btn 那条通用规则之外的
+     弹性布局撑满整行。appearance: none 去掉 iOS 原生箭头，换成与胶囊按钮同高的小指示。 */
+  flex: 0 0 auto;
+  width: auto;
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 5px 22px 5px 9px;
+  border: 1px solid var(--qa-border, rgba(128, 128, 128, 0.35));
+  border-radius: 8px;
+  background-color: transparent;
+  color: inherit;
+  font-size: calc(12px * var(--app-text-scale, 1));
+  font-weight: 700;
+  text-align: center;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 12px) calc(50% + 1px), calc(100% - 8px) calc(50% + 1px);
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+}
+
 .qa-perf-copy-row .qa-sheet-btn {
   /* .qa-sheet-btn 的基础样式带 flex: 1（给弹窗底部并排大按钮用的）。
      这里只覆盖 flex-shrink 的话，flex-grow 仍是 1、flex-basis 仍是 0%，

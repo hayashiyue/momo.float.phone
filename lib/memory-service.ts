@@ -7,16 +7,29 @@ import { resolveAuxiliaryApiConfig } from "./settings-storage";
 import { generateEmbedding, resolveEmbeddingModel, cosineSimilarity } from "./memory-embedding";
 import { estimateTokens } from "./token-counter";
 
-// 单条记忆的 token 数缓存：8200 条记忆每轮生成都要 estimateTokens 跑一遍全文正则，
-// 实测「查记忆」稳定 170~389ms。记忆条目对象在 memory-storage 的缓存里引用不变，
-// 用 WeakMap 缓存后第二次起 < 5ms，且不会阻止 GC 回收被删掉的记忆。
-const _memoryTokenMemo = new WeakMap<MemoryEntry, number>();
+// 单条记忆的 token 数缓存：每轮生成都要对全部记忆跑一遍 estimateTokens（全文正则）。
+// 不能用 WeakMap 以对象引用作键——memory-storage 的 saveMemoryEntry 会整库失效缓存，
+// 下次 loadMemoryEntries 重新 getAll 产出一批全新对象，引用全换，缓存必然 100% 未命中。
+// 改用稳定键：id + 更新时间 + 内容长度，重读后仍是同一批 id，缓存能跨过这一层。
+// 上限 12000 条（远超实际记忆量），超限按插入序淘汰最旧的。
+const MEMORY_TOKEN_MEMO_MAX = 12_000;
+const _memoryTokenMemo = new Map<string, number>();
+
+function memoryTokenKey(entry: MemoryEntry): string {
+    const stamp = entry.updatedAt || entry.createdAt || "";
+    return `${entry.id}:${stamp}:${entry.content.length}`;
+}
 
 function memoryTokenCost(entry: MemoryEntry): number {
-    const cached = _memoryTokenMemo.get(entry);
+    const key = memoryTokenKey(entry);
+    const cached = _memoryTokenMemo.get(key);
     if (cached !== undefined) return cached;
     const cost = estimateTokens(entry.content) + 4;
-    _memoryTokenMemo.set(entry, cost);
+    if (_memoryTokenMemo.size >= MEMORY_TOKEN_MEMO_MAX) {
+        const oldest = _memoryTokenMemo.keys().next();
+        if (!oldest.done) _memoryTokenMemo.delete(oldest.value);
+    }
+    _memoryTokenMemo.set(key, cost);
     return cost;
 }
 

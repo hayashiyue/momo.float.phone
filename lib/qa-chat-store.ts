@@ -348,6 +348,8 @@ const PERSIST_DEBOUNCE_MS = 400;
 function writeQaState(): Promise<void> {
     return new Promise<void>((resolve) => {
         if (typeof indexedDB === "undefined") { resolve(); return; }
+        // 未水合时严禁写盘：此时 sessions 只是内存空数组，写下去会把上次的真实会话覆盖掉。
+        if (!hydrated) { resolve(); return; }
         openQaDbPromise().then(async (db) => {
             try {
                 const tx = db.transaction(QA_STORE, "readwrite");
@@ -425,13 +427,32 @@ export async function hydrateQaChat(): Promise<void> {
             resolve();
             return;
         }
+        // 只有真正读到记录才算水合成功。闪退重开瞬间 iOS 的 IDB 守护进程常还在清理
+        // 上个进程的事务锁，读失败一次就把 hydrated 写死，会让工坊永久停在空态
+        // （消息列表空、导航条不出现），只能强杀进程才能恢复。
+        // 失败时保持 hydrated = false 并释放 hydratePromise，下次回到前台可重试。
+        let readOk = false;
         openQaDbPromise().then(async (db) => {
             try {
                 const tx = db.transaction(QA_STORE, "readonly");
                 const get = tx.objectStore(QA_STORE).get(QA_STATE_KEY);
                 const state = await new Promise<PersistedState | undefined>((done) => {
-                    get.onsuccess = () => done(get.result as PersistedState | undefined);
-                    get.onerror = () => done(undefined);
+                    // 只有 onsuccess 才算读成功。onerror 是正常 resolve（不会抛进 catch），
+                    // 若把 readOk 写在 await 之后，读盘报错也会被当成成功、工坊照样锁死空态。
+                    // 同时兜住事务级 error/abort，避免 promise 永远挂起、hydratePromise 永不释放。
+                    let settled = false;
+                    const finish = (value?: PersistedState) => {
+                        if (settled) return;
+                        settled = true;
+                        done(value);
+                    };
+                    get.onsuccess = () => {
+                        readOk = true;
+                        finish(get.result as PersistedState | undefined);
+                    };
+                    get.onerror = () => finish(undefined);
+                    tx.onerror = () => finish(undefined);
+                    tx.onabort = () => finish(undefined);
                 });
                 if (state && Array.isArray(state.sessions)) {
                     sessions = state.sessions.slice(0, MAX_SESSIONS);
@@ -441,15 +462,16 @@ export async function hydrateQaChat(): Promise<void> {
                             : (sessions[0]?.id ?? null);
                 }
             } catch {
-                // 读失败按空态处理，不阻塞进入工坊
+                // 读失败不置 hydrated，留待下次重试
             } finally {
-                hydrated = true;
+                if (readOk) hydrated = true;
+                else hydratePromise = null;
                 emit();
                 resolve();
             }
         }).catch(() => {
             resetQaDbConnection();
-            hydrated = true;
+            hydratePromise = null;
             emit();
             resolve();
         });
@@ -809,6 +831,8 @@ export async function sendQaMessage(
         perfQaTraceId = createPerfTraceId("qa");
         try {
             const elapsed = typeof performance !== "undefined" ? performance.now() - perfQaT0 : 0;
+            // 必须回写：收官段用 perfQaAssembleMs 记本地耗时，不回写会被覆盖成 0。
+            perfQaAssembleMs = Math.round(elapsed);
             recordPerfTrace({
                 id: perfQaTraceId,
                 channel: "qa",

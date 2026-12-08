@@ -47,18 +47,19 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
     let cancelled = false;
     (async () => {
       const packs = loadStickerPacksForCharacters(characterIds).filter((pack) => pack.stickers.length > 0);
-      const urlByName: Record<string, string> = {};
+      // resolvePackStickerMap 返回的键是 sticker.id，不是 sticker.name，据此反查才能取到图。
+      const urlByStickerId: Record<string, string> = {};
       for (const pack of packs) {
         const map = await resolvePackStickerMap(pack);
-        for (const [name, url] of Object.entries(map)) {
-          if (url) urlByName[name] = url;
+        for (const [stickerId, url] of Object.entries(map)) {
+          if (url) urlByStickerId[stickerId] = url;
         }
       }
       if (cancelled) return;
       const items: StickerSearchItem[] = [];
       for (const pack of packs) {
         for (const sticker of pack.stickers) {
-          items.push({ key: `custom:${pack.id}:${sticker.id}`, name: sticker.name, url: urlByName[sticker.name] });
+          items.push({ key: `custom:${pack.id}:${sticker.id}`, name: sticker.name, url: urlByStickerId[sticker.id] });
         }
       }
       setCustomItems(items);
