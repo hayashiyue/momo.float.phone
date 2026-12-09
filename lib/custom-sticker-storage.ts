@@ -11,7 +11,7 @@ import {
     isAnimatedImageBlob,
     checkAnimatedAssetSize,
 } from "./theme-storage";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { kvGet, kvSet, registerKvMigration, isKvHydrated } from "./kv-db";
 
 const PACKS_KEY = "ai_phone_sticker_packs_v1";
 const ASSIGN_KEY = "ai_phone_sticker_assign_v1";
@@ -64,6 +64,9 @@ function readPacks(): StickerPack[] {
 
 function writePacks(packs: StickerPack[]): void {
     if (typeof window === "undefined") return;
+    // 红线 30：kv 未水合时缓存是空的，「读失败」和「本来没有」无法区分，
+    // 此时写盘会把空数组覆盖进 IndexedDB，外链地址/图集配置永久丢失。
+    if (!isKvHydrated()) return;
     const next = JSON.stringify(packs);
     kvSet(PACKS_KEY, next);
     _packsMemoRaw = next;
@@ -85,6 +88,8 @@ function readAssignments(): AssignmentMap {
 
 function writeAssignments(map: AssignmentMap): void {
     if (typeof window === "undefined") return;
+    // 红线 30：未水合禁写盘，否则会把角色绑定关系整表覆盖成空。
+    if (!isKvHydrated()) return;
     const next = JSON.stringify(map);
     kvSet(ASSIGN_KEY, next);
     _assignMemoRaw = next;

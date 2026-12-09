@@ -177,6 +177,8 @@ function* assembleNativeTimeline(
     options?: {
         afterTimestamp?: string;
         userName?: string;
+        /** 按会话直读的全量消息（仅记忆总结等需要完整历史的路径传入，避免热窗口漏数据） */
+        chatHistoryOverride?: Map<string, ChatMessage[]>;
         appId?: import("./settings-types").ContentAppId;
         excludeOfflineSessionId?: string;
         /** 限定聊天账号；undefined 表示跨账号读取，null 表示只读主号。 */
@@ -319,7 +321,9 @@ function* assembleNativeTimeline(
 
     for (const session of directSessions) {
         const sessionUserName = resolveChatAccountUserIdentity(session.chatAccountId, characterId, "chat")?.name || session.userNickname || userName;
-        const allMessages = loadChatMessages(session.id);
+        // 热窗口下 loadChatMessages 只有最近若干条。记忆总结等「必须看到全部历史」的
+        // 调用会通过 chatHistoryOverride 传入按会话直读 IndexedDB 的全量消息。
+        const allMessages = options?.chatHistoryOverride?.get(session.id) ?? loadChatMessages(session.id);
         const messages = scanWindow > 0 && allMessages.length > scanWindow ? allMessages.slice(-scanWindow) : allMessages;
         for (const msg of messages) {
             // 每 100 条让一帧（红线 31：间隔不得大于 100）
@@ -965,8 +969,9 @@ export async function loadNativeTimelineAsync(...args: Parameters<typeof assembl
     const signal = options?.signal;
     if (signal?.aborted) throw createAbortError("扫描已停止");
 
-    // 只在组装短期记忆时复用缓存（未传 afterTimestamp）；长期总结必须重扫。
-    if (!options?.afterTimestamp) {
+    // 只在组装短期记忆时复用缓存（未传 afterTimestamp 且未注入全量历史）；
+    // 长期总结与全量历史注入必须重扫，且不得把全量结果写进常规缓存。
+    if (!options?.afterTimestamp && !options?.chatHistoryOverride) {
         const key = buildTimelineCacheKey(args[0], options);
         const cached = _timelineCache.get(key);
         if (cached && Date.now() - cached.at < _TIMELINE_CACHE_TTL_MS) {

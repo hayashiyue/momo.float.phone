@@ -92,9 +92,12 @@ export function resetIdleReconnectForSession(sessionId: string): IdleReconnectRu
     const rules = loadIdleReconnectRules();
     const rule = rules.find(item => item.sessionId === sessionId);
     if (!rule) return null;
-    if (rule.consecutiveCount !== 0) {
-        rule.consecutiveCount = 0;
-    }
+    // 只有字段真的变了才写盘：每发一条消息都会走到这里，无条件 saveRules 会让
+    // kv 内容版本号 +1，时间线缓存随之整份作废。
+    const hadCount = rule.consecutiveCount !== 0;
+    const hadSuppress = rule.suppressedUntil !== undefined;
+    if (!hadCount && !hadSuppress) return rule;
+    if (hadCount) rule.consecutiveCount = 0;
     rule.suppressedUntil = undefined;
     saveRules(rules);
     return rule;

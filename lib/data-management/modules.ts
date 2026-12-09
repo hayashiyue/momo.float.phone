@@ -70,7 +70,9 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
       {
         type: "localStorage",
         label: "聊天迁移标记",
-        keys: ["ai_phone_idb_migrated_v1"],
+        // 热窗口清单也在这里登记：它决定开屏只读哪几百条消息，
+        // 被「缓存与未分类数据」清理器扫走只会让下次开屏重建一次（慢，但不丢数据）。
+        keys: ["ai_phone_idb_migrated_v1", "ai_phone_chat_hot_index_v1"],
       },
     ],
   },

@@ -25,6 +25,7 @@ import {
     createToolExecutionId,
     isSessionStreamingEnabled,
     resolveMeetingInviteCardConfig,
+    getSessionTotalMessageCount,
 } from "./chat-storage";
 import { extractTextToolDirectiveText, stripTextToolDirectives } from "./text-tool-protocol";
 import { applyWithProtectedAvatarDecisionMarkers, findUserAvatarChangeIntent } from "./chat-avatar-intent";
@@ -1081,9 +1082,26 @@ export async function sendLLMRequestPreferStream(
         return result.content;
     } catch (error) {
         if (received || options?.signal?.aborted) throw error;
+        if (!shouldFallbackToNonStream(error)) throw error;
         console.warn("[ChatEngine] 流式请求没有收到内容，退回非流式重试：", error);
         return sendLLMRequest(config, preset, messages, regexes, meta, options);
     }
+}
+
+/**
+ * 只有「中转站明确不支持流式」才允许回退非流式重发（红线 35）。
+ * 网络错误（Load failed）、超时、429、5xx 都可能是服务端已经收到并计费的请求，
+ * 盲目重发等于两份 48k～64k tok 提示词在等待期同时驻留，内存峰值翻倍。
+ */
+function shouldFallbackToNonStream(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    // 200 但没有解析到任何文本增量：对方返回的是普通 JSON，不是 SSE
+    if (message.includes("流式响应没有解析到文本增量")) return true;
+    const statusMatch = /API Stream Error (\d{3})/.exec(message);
+    if (!statusMatch) return false;
+    const status = Number(statusMatch[1]);
+    // 400/405/415/422：请求本身不被接受，通常是接口不认 stream 参数
+    return status === 400 || status === 405 || status === 415 || status === 422;
 }
 
 /**
@@ -2283,8 +2301,11 @@ export async function buildChatPromptMessages(
 
     // 规模账单：只做一次字符累加（字符串长度读取，零解析成本），供耗时诊断用。
     // 这里刻意不 estimateTokens——那要走正则，会把这趟诊断变成新的开销。
-    const perfCountChars = (text: string): number => text.length;
-    const perfTotalChars = llmMessages.reduce((sum, message) => sum + perfCountChars(message.content ?? ""), 0);
+    // 开启识图时 message.content 是 LLMContentPart[] 而不是字符串，
+    // 直接取 .length 会得到「分片个数」这种毫无意义的数，严格 TS 下还会报类型错。
+    // 这里只把字符串部分计入，图片分片不计字符数（它本来也不是文本开销）。
+    const perfCountChars = (content: unknown): number => typeof content === "string" ? content.length : 0;
+    const perfTotalChars = llmMessages.reduce((sum, message) => sum + perfCountChars(message.content), 0);
     // 逐本统计世界书：用户据此判断哪本占得太多、要不要摘掉
     const perfWorldBooks = worldBooks.map(book => ({
         name: book.name || "未命名世界书",
@@ -2294,7 +2315,16 @@ export async function buildChatPromptMessages(
     const perfMemoryChars = perfCountChars(longTermMemories) + perfCountChars(coreMemories);
     const perfHistoryChars = promptHistory.reduce((sum, message) => sum + perfCountChars(message.content ?? ""), 0);
     const perfRecentChars = recentBlocks.reduce((sum, block) => sum + perfCountChars(block.content ?? ""), 0);
-    const perfPresetChars = Math.max(0, perfTotalChars - perfWorldBookChars - perfMemoryChars - perfHistoryChars - perfRecentChars);
+    // 预设字数必须用「本轮实际注入的世界书字数」做减数，不能用绑定书总字数：
+    // 绑定 5 本共 55.5k 而实际只注入几百字时，用总字数相减会得到负数、被压成 0，
+    // 面板显示「预设 0 tok」纯属算术假象（不是预设没生效）。
+    const perfInjectedWorldBookChars = llmMessages.reduce((sum, message) => {
+        const marker = message._debugMeta?.marker ?? "";
+        return marker.startsWith("worldInfo") || marker.startsWith("WB:") || marker.startsWith("sharedWorldInfo")
+            ? sum + perfCountChars(message.content ?? "")
+            : sum;
+    }, 0);
+    const perfPresetChars = Math.max(0, perfTotalChars - perfInjectedWorldBookChars - perfMemoryChars - perfHistoryChars - perfRecentChars);
 
     return {
         llmMessages,
@@ -2311,8 +2341,9 @@ export async function buildChatPromptMessages(
             roomName: session.isGroup
                 ? `群聊·${session.groupName || "群聊"}(${(session.participantIds?.length ?? 0) + 1}人)`
                 : `单聊·${session.alias?.trim() || character.name}`,
-            // roomCount 是房间存量（仅参考），pickedCount / promptMessageCount 才是这次真正发出去的
-            roomCount: history.length,
+            // roomCount 是房间存量（仅参考），pickedCount / promptMessageCount 才是这次真正发出去的。
+            // 热窗口下 history 只有最近若干条，必须读会话真实总条数，否则面板永远显示 300。
+            roomCount: getSessionTotalMessageCount(session.id),
             pickedCount: promptHistory.length,
             promptMessageCount: llmMessages.length,
             presetName: preset?.name || (preset?.builtIn ? "内置预设" : undefined),

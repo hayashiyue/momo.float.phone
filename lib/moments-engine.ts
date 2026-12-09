@@ -980,9 +980,15 @@ async function triggerCharacterReply(
     let repliedToUser = false;
 
     while ((match = replyPattern.exec(replyText)) !== null) {
-        const replyToName = match[1].trim();
+        // 模型可能输出 [回复 "昵称"] / [回复 @昵称]，引号与 @ 会让后面的严格匹配失配；
+        // 一旦失配就降级成 npc 并把无根源的名字写进 replyToAuthorId（评论区冒出路人）。
+        const replyToName = match[1].trim()
+            .replace(/^["'“”『「]+/, "")
+            .replace(/["'“”』」]+$/, "")
+            .replace(/^@/, "")
+            .trim();
         const content = match[2].replace(/\[\/回复[）)\]]*\]?/g, "").trim();
-        if (!content) continue;
+        if (!content || !replyToName) continue;
 
         // Resolve replyTo fields
         let replyToAuthorType: "user" | "character" | "npc" = "npc";
@@ -996,7 +1002,9 @@ async function triggerCharacterReply(
             replyToAuthorType = "user";
             replyToAuthorId = "user";
         } else {
-            const replyChar = chars.find(c => c.name === replyToName);
+            // 与上方 user 判定保持同一套归一化：严格 === 会漏掉空格/全半角差异，
+            // 真实角色被判成 npc，回复就挂到同名的路人头上。
+            const replyChar = chars.find(c => normalizeIdentityName(c.name) === normalizeIdentityName(replyToName));
             if (replyChar) {
                 if (!isMomentRealCharacterAllowedForViewer(characterId, replyChar.id)) {
                     console.warn(`[Moments] Skipping character reply to cross-world character: "${replyToName}"`);
@@ -1016,7 +1024,7 @@ async function triggerCharacterReply(
                     : c.authorType === "npc"
                         ? c.authorName!
                         : (chars.find(ch => ch.id === c.authorId)?.name ?? "");
-                return cName === replyToName;
+                return normalizeIdentityName(cName) === normalizeIdentityName(replyToName);
             });
         if (latestByTarget) {
             if (replyToAuthorType === "user" && latestByTarget.authorType !== "user") {

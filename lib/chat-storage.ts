@@ -5,7 +5,8 @@ import {
     initChatDb,
     dbPutMessage, dbDeleteMessage, dbDeleteMessagesBySession, dbDeleteMessagesByIds,
     dbPutMessages, dbPutSessions, dbPutContacts, dbDeleteSession,
-    dbReplaceContacts, dbReplaceSessions, dbBulkPutMessages,
+    dbReplaceContacts, dbReplaceSessions, dbBulkPutMessages, dbLoadSessionMessages,
+    dbLoadSessionMessageSlice, CHAT_HOT_WINDOW_SIZE, writeHotIndex,
 } from "./chat-db";
 import { resolveUserIdentity } from "./settings-storage";
 import { loadCharacters, saveCharacters } from "./character-storage";
@@ -879,7 +880,10 @@ function getNextMessageOrder(sessionId: string): number {
         _nextMessageOrderCache.set(sessionId, cached + 1);
         return cached;
     }
-    let maxOrder = -1;
+    // 热窗口下 _messagesCache 只有最近若干条，全扫也看不到更早的 order，
+    // 必须用磁盘侧记录的真实 maxOrder 兜底，否则新消息会与未载入的老消息撞号。
+    const meta = _sessionTotalCountMap.get(sessionId);
+    let maxOrder = meta ? meta.maxOrder : -1;
     for (const msg of _messagesCache) {
         if (msg.sessionId !== sessionId) continue;
         const order = getStableMessageOrder(msg);
@@ -977,7 +981,53 @@ export function refreshChatImageRecord(row: ChatMessage) {
     if(typeof window!=="undefined")window.dispatchEvent(new CustomEvent("chat-messages-updated",{detail:{sessionId:row.sessionId}}));
 }
 let _nextMessageOrderCache = new Map<string, number>();
+// 每个会话的真实总条数与最大 order：热窗口只把最近若干条消息载入 _messagesCache，
+// 诊断面板的 roomCount 与上滑翻页都要靠它才知道「还有多少没载入」。
+let _sessionTotalCountMap = new Map<string, { totalCount: number; maxOrder: number }>();
 let _hydrated = false;
+
+// ── 热窗口清单同步 ──────────────────────────────
+// 开屏靠这份清单直接 bulkGet 最近若干条，避免重建时把整库消息反序列化一遍。
+// 任何增删改都必须尽快回写，否则下次开屏会走重建快照（慢一次）。
+let _hotIndexSyncScheduled = false;
+
+/**
+ * 把当前内存态回写到热窗口清单。
+ *
+ * 只在已水合时执行：未水合时 _messagesCache 是空的，写出去等于把清单清空。
+ * 用微任务合并同一轮的多次调用（一次回复拆 8 个气泡只写一次）。
+ */
+function scheduleHotIndexSync(): void {
+    if (!_hydrated || typeof window === "undefined" || _hotIndexSyncScheduled) return;
+    _hotIndexSyncScheduled = true;
+    queueMicrotask(() => {
+        _hotIndexSyncScheduled = false;
+        if (!_hydrated) return;
+        const index: Record<string, { totalCount: number; maxOrder: number; hotIds: string[] }> = {};
+        // _messagesCache 的数组顺序不等于消息顺序：导入按原顺序 push、拆条气泡
+        // 用 splice 插到中间，混在一起后「末尾 N 条」根本不是最新 N 条。
+        // 必须按 compareChatMessages 排完再取尾部，否则写进清单的是错位的 id。
+        const messagesBySession = new Map<string, ChatMessage[]>();
+        for (const message of _messagesCache) {
+            const list = messagesBySession.get(message.sessionId);
+            if (list) list.push(message);
+            else messagesBySession.set(message.sessionId, [message]);
+        }
+        for (const [sessionId, meta] of _sessionTotalCountMap) {
+            const sessionMessages = messagesBySession.get(sessionId) ?? [];
+            // 内存里只剩热窗口的一部分时无法保证覆盖完整窗口，直接不写这一项，
+            // 让下次开屏按主键重建（宁可慢一次，不能写出不完整清单）。
+            if (sessionMessages.length < Math.min(meta.totalCount, CHAT_HOT_WINDOW_SIZE)) continue;
+            const ordered = [...sessionMessages].sort(compareChatMessages);
+            index[sessionId] = {
+                totalCount: meta.totalCount,
+                maxOrder: meta.maxOrder,
+                hotIds: ordered.slice(-CHAT_HOT_WINDOW_SIZE).map(message => message.id),
+            };
+        }
+        writeHotIndex(index);
+    });
+}
 let _hydratePromise: Promise<void> | null = null;
 
 type NormalizedList<T> = { items: T[]; changed: boolean };
@@ -1391,7 +1441,13 @@ export function hydrateChatStorage(): Promise<void> {
     _hydratePromise = initChatDb().then(data => {
         const normalizedToolHistory = normalizeLegacyTextToolHistory(data.messages);
         _messagesCache = normalizedToolHistory.items;
+        // 热窗口只载入每个会话最近若干条，发号必须用磁盘侧的真实 maxOrder 起步，
+        // 否则新消息 order 会与未载入的老消息撞号（列表顺序错乱）。
+        _sessionTotalCountMap = data.sessionMeta ?? new Map();
         _nextMessageOrderCache = new Map();
+        for (const [sessionId, meta] of _sessionTotalCountMap) {
+            _nextMessageOrderCache.set(sessionId, meta.maxOrder + 1);
+        }
         for (const message of _messagesCache) rememberMessageOrder(message);
         if (normalizedToolHistory.changedMessages.length > 0) {
             dbPutMessages(normalizedToolHistory.changedMessages);
@@ -1541,6 +1597,8 @@ export function deleteChatSession(sessionId: string) {
     const filtered = sessions.filter(s => s.id !== sessionId);
     saveChatSessions(filtered);
     dbDeleteSession(sessionId);
+    _sessionTotalCountMap.delete(sessionId);
+    _nextMessageOrderCache.delete(sessionId);
     clearChatSessionMessages(sessionId); // Cleanup associated messages
 }
 
@@ -1568,6 +1626,61 @@ export function loadChatMessages(sessionId: string, limit?: number): ChatMessage
     return all;
 }
 
+/**
+ * 会话的真实总条数（含热窗口外的历史）。诊断面板的 roomCount 与上滑翻页
+ * 靠它才知道还有多少没载入；热窗口下 _messagesCache 里只有最近若干条。
+ */
+export function getSessionTotalMessageCount(sessionId: string): number {
+    const meta = _sessionTotalCountMap.get(sessionId);
+    if (meta) return meta.totalCount;
+    // 未登记（例如本会话在水合后新建）：回落到内存里实际条数。
+    return getSortedSessionMessages(sessionId).length;
+}
+
+/**
+ * 删除消息后同步热窗口元数据：totalCount 递减（不低于 0），
+ * maxOrder 保持不变（order 只增不减，删掉末尾也不回收号，避免与未载入历史撞号）。
+ */
+function noteSessionMessagesRemoved(sessionId: string, removed: number): void {
+    if (removed <= 0) return;
+    const meta = _sessionTotalCountMap.get(sessionId);
+    if (!meta) return;
+    _sessionTotalCountMap.set(sessionId, {
+        totalCount: Math.max(0, meta.totalCount - removed),
+        maxOrder: meta.maxOrder,
+    });
+}
+
+/** 该会话下一条消息应使用的 order 起始值（热窗口外还有历史时不能从 0 起）。 */
+export function getSessionNextOrderBase(sessionId: string): number {
+    const cached = _nextMessageOrderCache.get(sessionId);
+    if (cached !== undefined) return cached;
+    const meta = _sessionTotalCountMap.get(sessionId);
+    if (meta) return meta.maxOrder + 1;
+    return getSortedSessionMessages(sessionId).length;
+}
+
+/**
+ * 按会话直读 IndexedDB 的全量消息（排序后返回，不塞回常驻缓存）。
+ * 导出聊天记录、上滑翻旧页、强制全量记忆总结必须走这里。
+ */
+export async function loadFullSessionMessagesAsync(sessionId: string): Promise<ChatMessage[]> {
+    const rows = await dbLoadSessionMessages(sessionId);
+    return rows.map(row => row);
+}
+
+/**
+ * 上滑翻旧页：只取「距最新 offsetFromLatest 条」之前的一段，
+ * 不把整会话历史读进组件常驻。
+ */
+export async function loadOlderSessionMessagesSliceAsync(
+    sessionId: string,
+    offsetFromLatest: number,
+    count: number,
+): Promise<{ messages: ChatMessage[]; hasMore: boolean }> {
+    return dbLoadSessionMessageSlice(sessionId, offsetFromLatest, count);
+}
+
 function createMessageId(): string {
     return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -1588,6 +1701,11 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     status?: ChatMessageStatus;
     createdAt?: string;
 }): ChatMessage {
+    // 热窗口下新增消息不经过水合，总条数要在这里同步累加，
+    // 否则诊断面板与上滑翻页会一直读到旧的 totalCount。
+    // 只在已有元数据时累加：没有元数据说明是水合后新建的会话，
+    // getSessionTotalMessageCount 会回落到内存实际条数，不必在这里扫一遍。
+    const metaBefore = _sessionTotalCountMap.get(msg.sessionId);
     let newMsg: ChatMessage = {
         ...msg,
         id: createMessageId(),
@@ -1595,6 +1713,14 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         order: getNextMessageOrder(msg.sessionId),
         status: msg.status || "sent"
     };
+    // 计数与 maxOrder 都要跟上：maxOrder 供下次开屏直接发号，避免与冷消息撞号。
+    if (metaBefore) {
+        const assignedOrder = typeof newMsg.order === "number" && Number.isFinite(newMsg.order) ? newMsg.order : -1;
+        _sessionTotalCountMap.set(msg.sessionId, {
+            totalCount: metaBefore.totalCount + 1,
+            maxOrder: Math.max(metaBefore.maxOrder, assignedOrder),
+        });
+    }
     if (newMsg.role === "user" && !newMsg.senderName) {
         const owner = _sessionsCache.find(item => item.id === msg.sessionId);
         const identity = resolveChatAccountUserIdentity(owner?.chatAccountId, owner?.isGroup ? undefined : owner?.contactId, owner?.isGroup ? "group_chat" : "chat");
@@ -1674,6 +1800,7 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
         window.dispatchEvent(new CustomEvent(CHAT_MESSAGE_PUSHED_EVENT, { detail: { message: newMsg } }));
     }
     emitChatPluginEvent("message.persisted", { message: newMsg });
+    scheduleHotIndexSync();
 
     return newMsg;
 }
@@ -1696,6 +1823,16 @@ export function upsertImportedChatMessage(msg: ChatMessage): { message: ChatMess
         indexedMessageCount = _messagesCache.length;
     }
     dbPutMessage(newMsg);
+    // 单条导入同样要计入热窗口元数据，否则计数偏小、翻页判断失准。
+    const importMeta = _sessionTotalCountMap.get(newMsg.sessionId);
+    if (importMeta) {
+        const importOrder = typeof newMsg.order === "number" && Number.isFinite(newMsg.order) ? newMsg.order : -1;
+        _sessionTotalCountMap.set(newMsg.sessionId, {
+            totalCount: importMeta.totalCount + 1,
+            maxOrder: Math.max(importMeta.maxOrder, importOrder),
+        });
+        scheduleHotIndexSync();
+    }
 
     // 只有真正可能成为「最后一条可见消息」时才做全量预览刷新：
     // loadChatSessions() 会遍历全部会话并对整张消息缓存排序，逐条导入
@@ -1763,6 +1900,18 @@ export async function bulkUpsertImportedMessages(
     // concat 而不是 push(...arr)：超大数组（数万条）展开会触发 RangeError。
     _messagesCache = _messagesCache.concat(inserted);
     for (const message of inserted) rememberMessageOrder(message);
+    // 导入的消息不进热窗口，但真实条数要算进去，否则上滑翻页与诊断面板读到的
+    // totalCount 会一直偏小，翻不到刚导入的历史。
+    const insertedBySession = new Map<string, number>();
+    for (const message of inserted) {
+        insertedBySession.set(message.sessionId, (insertedBySession.get(message.sessionId) ?? 0) + 1);
+    }
+    for (const [sessionId, added] of insertedBySession) {
+        const meta = _sessionTotalCountMap.get(sessionId);
+        if (meta) {
+            _sessionTotalCountMap.set(sessionId, { totalCount: meta.totalCount + added, maxOrder: meta.maxOrder });
+        }
+    }
     // 可等待、分块、错误上抛的真实落库；失败时调用方能感知并提示用户，
     // 而不是内存里「导入成功」、重启后数据消失。
     await dbBulkPutMessages(inserted);
@@ -1996,8 +2145,16 @@ export function deleteChatMessage(messageId: string) {
     const deletedMessages = expandToolExecutionDeleteSet([targetMsg]);
     const deletedIds = new Set(deletedMessages.map(message => message.id));
     _messagesCache = _messagesCache.filter(message => !deletedIds.has(message.id));
+    const metaAfterDelete = _sessionTotalCountMap.get(sessionId);
+    if (metaAfterDelete) {
+        _sessionTotalCountMap.set(sessionId, {
+            totalCount: Math.max(0, metaAfterDelete.totalCount - deletedIds.size),
+            maxOrder: metaAfterDelete.maxOrder,
+        });
+    }
     syncDeletedResponseBatchMetadata(deletedMessages);
     dbDeleteMessagesByIds([...deletedIds]);
+    scheduleHotIndexSync();
 
     // Recalculate the last message for the session to update the preview
     const lastMsg = getLastVisibleSessionMessage(sessionId);
@@ -2032,8 +2189,10 @@ export function deleteChatMessagesFrom(messageId: string) {
     const deletedIdSet = new Set(deletedIds);
 
     _messagesCache = _messagesCache.filter(m => !deletedIdSet.has(m.id));
+    noteSessionMessagesRemoved(sessionId, deletedIds.length);
     syncDeletedResponseBatchMetadata(deletedMessages);
     dbDeleteMessagesByIds(deletedIds);
+    scheduleHotIndexSync();
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
 
@@ -2066,9 +2225,11 @@ export function deleteChatMessagesByIds(sessionId: string, messageIds: string[])
 
     const deletedIdSet = new Set(deletedIds);
     _messagesCache = _messagesCache.filter(m => m.sessionId !== sessionId || !deletedIdSet.has(m.id));
+    noteSessionMessagesRemoved(sessionId, deletedIds.length);
     syncDeletedResponseBatchMetadata(deletedMessages);
     dbDeleteMessagesByIds(deletedIds);
     reindexSessionMessageOrders(sessionId);
+    scheduleHotIndexSync();
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
     const sessions = loadChatSessions();
@@ -2128,7 +2289,12 @@ export function retractChatMessage(messageId: string) {
 export function clearChatSessionMessages(sessionId: string) {
     const deletedMessages = _messagesCache.filter(m => m.sessionId === sessionId);
     _messagesCache = _messagesCache.filter(m => m.sessionId !== sessionId);
+    // 清空后该会话条数归零、发号从头开始，热窗口元数据必须一起清掉，
+    // 否则诊断面板与翻页判断仍停在清空前的条数。
+    _sessionTotalCountMap.delete(sessionId);
+    _nextMessageOrderCache.delete(sessionId);
     dbDeleteMessagesBySession(sessionId);
+    scheduleHotIndexSync();
 
     // Update session to remove last message preview
     const sessions = loadChatSessions();
@@ -2215,11 +2381,13 @@ export function clearChatSessionToolHistory(sessionId: string): ClearChatSession
         .map(msg => cleanedById.get(msg.id) || msg);
 
     if (deletedIds.size > 0) {
+        noteSessionMessagesRemoved(sessionId, deletedIds.size);
         syncDeletedResponseBatchMetadata(sessionMessages.filter(message => deletedIds.has(message.id)));
     }
 
     if (deletedIds.size > 0) dbDeleteMessagesByIds([...deletedIds]);
     if (cleanedMessages.length > 0) dbPutMessages(cleanedMessages);
+    if (deletedIds.size > 0) scheduleHotIndexSync();
     if (deletedIds.size > 0) reindexSessionMessageOrders(sessionId);
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
@@ -2480,6 +2648,8 @@ export function replaceMessageWithParts(
     // Remove original
     _messagesCache.splice(idx, 1);
     dbDeleteMessage(originalId);
+    // 一条原文被拆成多个气泡：先按删除量递减，写入后按新增量补回。
+    noteSessionMessagesRemoved(original.sessionId, 1);
 
     // Insert parsed parts at the same position, preserving timestamp
     const newMsgs: ChatMessage[] = [];
@@ -2514,6 +2684,14 @@ export function replaceMessageWithParts(
     }
 
     reindexSessionMessageOrders(original.sessionId);
+    const splitMeta = _sessionTotalCountMap.get(original.sessionId);
+    if (splitMeta) {
+        _sessionTotalCountMap.set(original.sessionId, {
+            totalCount: splitMeta.totalCount + newMsgs.length,
+            maxOrder: splitMeta.maxOrder,
+        });
+    }
+    scheduleHotIndexSync();
     const newIds = new Set(newMsgs.map(msg => msg.id));
     return getSortedSessionMessages(original.sessionId).filter(msg => newIds.has(msg.id));
 }
@@ -2550,6 +2728,8 @@ export function replaceResponseBatchWithParts(
     const deletedIds = batchMessages.map(m => m.id);
     _messagesCache = _messagesCache.filter(m => !deletedIds.includes(m.id));
     dbDeleteMessagesByIds(deletedIds);
+    // 旧批次被拆成若干新气泡，条数会变：先按删除量递减，写入后再按新增量补回。
+    noteSessionMessagesRemoved(sessionId, deletedIds.length);
 
     const baseTime = new Date(firstMessage.createdAt).getTime();
     const visibleMessages: ChatMessage[] = parts.map((part, index) => ({
@@ -2605,6 +2785,7 @@ export function replaceResponseBatchWithParts(
     _messagesCache.splice(insertIdx, 0, ...newMessages);
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);
+    scheduleHotIndexSync();
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
     const sessions = loadChatSessions();
@@ -2672,6 +2853,8 @@ export function replaceGroupResponseRound(
     const deletedIds = roundMessages.map(m => m.id);
     _messagesCache = _messagesCache.filter(m => !deletedIds.includes(m.id));
     dbDeleteMessagesByIds(deletedIds);
+    // 群聊整轮重 Roll：旧批次删除、新气泡写入，净变化要同步进热窗口元数据。
+    noteSessionMessagesRemoved(sessionId, deletedIds.length);
 
     const baseTime = new Date(firstMessage.createdAt).getTime();
     const newMessages: ChatMessage[] = messages.map((msg, index) => ({
@@ -2704,6 +2887,14 @@ export function replaceGroupResponseRound(
     _messagesCache.splice(insertIdx, 0, ...newMessages);
     dbPutMessages(newMessages);
     reindexSessionMessageOrders(sessionId);
+    const roundMeta = _sessionTotalCountMap.get(sessionId);
+    if (roundMeta) {
+        _sessionTotalCountMap.set(sessionId, {
+            totalCount: roundMeta.totalCount + newMessages.length,
+            maxOrder: roundMeta.maxOrder,
+        });
+    }
+    scheduleHotIndexSync();
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
     const sessions = loadChatSessions();

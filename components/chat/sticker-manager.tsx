@@ -292,7 +292,7 @@ const StickerCard = memo(function StickerCard({
         <div className="flex flex-col items-center gap-2 relative group cursor-pointer">
             <div className="w-full aspect-square rounded-[20px] overflow-hidden bg-black/5 dark:bg-white/5 flex items-center justify-center relative p-1 transition-transform group-active:scale-95">
                 {imageUrl ? (
-                    <img src={imageUrl} alt={sticker.name} className="w-full h-full object-contain drop-shadow-sm" />
+                    <img src={imageUrl} alt={sticker.name} referrerPolicy="no-referrer" loading="lazy" className="w-full h-full object-contain drop-shadow-sm" />
                 ) : (
                     <span className="ts-12 font-medium text-[var(--c-text)] opacity-40">...</span>
                 )}
@@ -360,14 +360,11 @@ function PackEditor({ pack, onBack }: { pack: StickerPack; onBack: () => void })
         const fresh = loadStickerPacks().find(p => p.id === pack.id);
         if (fresh) {
             setCurrentPack(fresh);
-            resolvePackStickerMap(fresh).then((nameMap) => {
-                const next: Record<string, string> = {};
-                fresh.stickers.forEach(sticker => {
-                    const url = nameMap[sticker.name];
-                    if (url) next[sticker.id] = url;
-                });
-                setUrlMap(next);
-            });
+            // resolvePackStickerMap 返回的键是 sticker.id，不是 sticker.name（红线 29）。
+            // 此前用 name 反查 id 字典永远取不到，管理页整页空白。
+            resolvePackStickerMap(fresh)
+                .then((idMap) => { setUrlMap(idMap); })
+                .catch(() => { setUrlMap({}); });
         }
     }, [pack.id]);
 

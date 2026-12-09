@@ -1666,9 +1666,6 @@ function PokeBubble({ msg, charName, userName }: { msg: ChatMessage; charName?: 
 // 而 GIF 是原样保留的（custom-sticker-storage 的 isAnimatedImageBlob 分支，
 // 单张上限 3MB，dataURL 还要再大约 1/3）。只按条数限容时，混几张 GIF 就能把堆顶穿。
 // 因此改为「条数 + 字节」双上限：条数兜住常规 webp 图集，字节兜住 GIF。
-// 条数与字节必须同时约束：普通表情压成 200px webp 每张约 10~20KB，80 张约 1~1.6MB，
-// 可覆盖 4~5 个图集；而 GIF 是原样保留的（custom-sticker-storage 的 isAnimatedImageBlob 分支，
-// 单张上限 3MB，dataURL 还要再大约 1/3），只按条数限容时混几张 GIF 就能把堆顶穿。
 const STICKER_URL_CACHE_MAX = 80;
 const STICKER_URL_CACHE_MAX_BYTES = Math.round(2.5 * 1024 * 1024);
 const _stickerUrlCache = new Map<string, string>();
@@ -1779,6 +1776,7 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
                 <img
                     src={imgUrl}
                     alt={label || "表情包"}
+                    referrerPolicy="no-referrer"
                     className="w-[120px] h-[120px] object-contain"
                     decoding="async"
                     style={{ WebkitTouchCallout: 'none', userSelect: 'none', pointerEvents: 'none' }}

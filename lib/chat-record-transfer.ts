@@ -1,7 +1,8 @@
 import {
   CHAT_MESSAGE_PUSHED_EVENT,
-  loadChatMessages,
   bulkUpsertImportedMessages,
+  getSessionNextOrderBase,
+  loadFullSessionMessagesAsync,
   type ChatMessage,
   type ChatSession,
 } from "./chat-storage";
@@ -89,7 +90,9 @@ function isValidMessage(value: unknown): value is ChatMessage {
 }
 
 export async function createChatRecordExport(session: ChatSession, name: string): Promise<Blob> {
-  const messages = loadChatMessages(session.id).map((message) => {
+  // 必须按会话直读 IndexedDB 全量：热窗口下 loadChatMessages 只有最近若干条，
+  // 用它导出会静默丢历史（用户看到「导出成功」，实际少了上万条）。
+  const messages = (await loadFullSessionMessagesAsync(session.id)).map((message) => {
     const clone = JSON.parse(JSON.stringify(message)) as ChatMessage;
     delete clone.isTyping;
     return clone;
@@ -158,7 +161,8 @@ export async function importChatRecordFile(
     idReplacements.set(message.id, nextId);
   }
   const allReplacements = new Map([...mediaReplacements, ...idReplacements]);
-  const baseOrder = loadChatMessages(targetSession.id).length;
+  // 热窗口下 loadChatMessages().length 只是窗口条数，导入的 order 会与历史撞号。
+  const baseOrder = getSessionNextOrderBase(targetSession.id);
   let skipped = parsed.messages.length - validMessages.length;
   // 先在内存里一次性完成全部字段的改写（媒体引用、消息 ID、目标会话、
   // 顺序号），再交给批量接口统一落库。旧的逐条 upsert 路径每条消息都会

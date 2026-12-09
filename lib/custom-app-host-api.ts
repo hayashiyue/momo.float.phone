@@ -434,9 +434,11 @@ function normalizeWorldBookEntry(record: Record<string, unknown>, index = 0): Wo
 
 function readWorldActivations(appId?: string): CustomAppWorldActivation[] {
   const now = Date.now();
-  const items = parseJsonArray<CustomAppWorldActivation>(CUSTOM_APP_WORLD_ACTIVATIONS_KEY)
-    .filter(item => !item.expiresAt || new Date(item.expiresAt).getTime() > now);
-  writeJsonArray(CUSTOM_APP_WORLD_ACTIVATIONS_KEY, items);
+  const rawItems = parseJsonArray<CustomAppWorldActivation>(CUSTOM_APP_WORLD_ACTIVATIONS_KEY);
+  const items = rawItems.filter(item => !item.expiresAt || new Date(item.expiresAt).getTime() > now);
+  // 纯读取函数不得无条件写盘：单次生成会调它两次，每次都写会让 kv 内容版本号 +1，
+  // 时间线缓存因此整份作废。只有确实剔除了过期项时才回写。
+  if (items.length !== rawItems.length) writeJsonArray(CUSTOM_APP_WORLD_ACTIVATIONS_KEY, items);
   return appId ? items.filter(item => item.appId === appId) : items;
 }
 

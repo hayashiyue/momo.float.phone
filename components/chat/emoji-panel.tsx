@@ -172,11 +172,17 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
             return;
         }
         let cancelled = false;
-        resolvePackStickerMap(activePack).then(map => {
-            if (cancelled) return;
-            // 整体替换而不是合并：只保留当前激活图集，切走后旧图集的 Base64 立即释放
-            setPackUrlMap({ [activePack.id]: map });
-        });
+        resolvePackStickerMap(activePack)
+            .then(map => {
+                if (cancelled) return;
+                // 整体替换而不是合并：只保留当前激活图集，切走后旧图集的 Base64 立即释放
+                setPackUrlMap({ [activePack.id]: map });
+            })
+            .catch(() => {
+                // 读图失败不能静默留空（无 catch 时整本图集全空白且永不重试）
+                if (cancelled) return;
+                setPackUrlMap({});
+            });
         return () => { cancelled = true; };
     }, [activePack]);
 
@@ -232,7 +238,7 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
                         >
                             <div className="w-9 h-9 flex items-center justify-center shrink-0">
                                 {url ? (
-                                    <img src={url} alt={sticker.name} className="w-9 h-9 object-contain" decoding="async" />
+                                    <img src={url} alt={sticker.name} referrerPolicy="no-referrer" loading="lazy" className="w-9 h-9 object-contain" decoding="async" />
                                 ) : (
                                     <span className="ts-9 text-[var(--c-text)] max-w-full truncate">{sticker.name}</span>
                                 )}

@@ -194,6 +194,9 @@ export function kvGet(key: string): string | null {
 let _contentWriteVersion = 0;
 
 function isTimelineIrrelevantKey(key: string): boolean {
+    // 下列键的写入不影响 assembleNativeTimeline 的任何输出，但此前漏登记：
+    // 表情包/自定义APP/冷场重连/设置/主题每写一次就把时间线缓存整份作废，
+    // 下一轮生成白白全量重扫十几类模块（「扫描其它应用」600~900ms 的来源）。
     return key.startsWith("ai_phone_api_logs")
         || key.startsWith("ai_phone_qa_api_logs")
         || key.startsWith("ai_phone_qa_")
@@ -214,7 +217,15 @@ function isTimelineIrrelevantKey(key: string): boolean {
         || key.startsWith("chat-generating:")
         || key.startsWith("chat-offline-mode:")
         || key.startsWith("chat-theater-mode:")
-        || key.startsWith("ai_phone_weixin_cloud_");
+        || key.startsWith("ai_phone_weixin_cloud_")
+        || key.startsWith("ai_phone_custom_app_")
+        || key.startsWith("ai_phone_sticker_")
+        || key.startsWith("ai_phone_idle_reconnect_")
+        || key.startsWith("ai_phone_chat_settings_")
+        || key.startsWith("ai_phone_theme_")
+        || key.startsWith("ai_phone_removed_contacts_")
+        || key.startsWith("ai_phone_roleplay_discussion_")
+        || key.startsWith("screen_chat_ack_");
 }
 
 /** 内容类 KV 的写入版本号；时间线缓存靠它判断是否需要重扫 */
@@ -230,7 +241,10 @@ function noteContentWrite(key: string): void {
 export function kvSet(key: string, value: string): void {
     _cache.set(key, value);
     noteContentWrite(key);
-    if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
+    // iOS 的 localStorage 是同步磁盘写，每次 kvSet 都写会阻塞主线程（点角色要等一拍的来源）。
+    // 水合正常时只靠 IndexedDB 异步落盘；未水合或水合失败时保留同步兜底，
+    // 保证「读不到」和「本来没有」不会混为一谈。IDB 写入失败时在 catch 里补写。
+    if (isManagedLegacyKey(key) && (!_hydrated || _hydrateError)) writeFallbackLocalStorage(key, value);
     kvDb.entries.put({ key, value }).then(() => {
         if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
     }).catch(err => {
@@ -244,7 +258,7 @@ export function kvSet(key: string, value: string): void {
 export async function kvSetAsync(key: string, value: string): Promise<void> {
     _cache.set(key, value);
     noteContentWrite(key);
-    if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
+    if (isManagedLegacyKey(key) && (!_hydrated || _hydrateError)) writeFallbackLocalStorage(key, value);
     try {
         await kvDb.entries.put({ key, value });
         if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);

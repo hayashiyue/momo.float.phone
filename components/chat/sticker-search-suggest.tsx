@@ -140,7 +140,7 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
           >
             <span className="w-14 h-14 flex items-center justify-center overflow-hidden">
               {item.url ? (
-                <img src={item.url} alt={item.name} className="w-14 h-14 object-contain" draggable={false} />
+                <img src={item.url} alt={item.name} referrerPolicy="no-referrer" loading="lazy" className="w-14 h-14 object-contain" draggable={false} />
               ) : item.emoji ? (
                 <span className="text-[32px] leading-none">{item.emoji}</span>
               ) : (

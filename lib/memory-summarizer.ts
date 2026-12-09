@@ -17,6 +17,7 @@ import {
     DeletedMemorySourceError,
 } from "./memory-storage";
 import { resolveAuxiliaryApiConfig } from "./settings-storage";
+import { loadChatSessions, loadFullSessionMessagesAsync, type ChatMessage } from "./chat-storage";
 import { loadNativeTimelineAsync, formatTimelineForSummarization, filterTimelineByAllowedSources } from "./short-term-assembler";
 import { generateEmbedding, resolveEmbeddingModel } from "./memory-embedding";
 import { simpleLLMCall } from "./api-helpers";
@@ -26,6 +27,21 @@ import { memorySourceEventKey } from "./memory-source-deletions";
 
 /** Per-character lock to prevent concurrent summarization. */
 const summarizingSet = new Set<string>();
+
+/**
+ * 强制全量总结时按会话直读 IndexedDB 的完整历史。
+ * 只把该角色参与的会话读进来，读完即用即弃，不塞回常驻消息缓存。
+ */
+async function buildFullChatHistoryOverride(characterId: string): Promise<Map<string, ChatMessage[]>> {
+    const map = new Map<string, ChatMessage[]>();
+    const sessions = loadChatSessions().filter(session =>
+        session.contactId === characterId || session.participantIds?.includes(characterId),
+    );
+    for (const session of sessions) {
+        map.set(session.id, await loadFullSessionMessagesAsync(session.id));
+    }
+    return map;
+}
 
 /**
  * Check if summarization should run based on event counter, then execute.
@@ -89,8 +105,17 @@ export async function runSummarizationPipeline(
     // 必须走异步版：同步版 loadNativeTimeline 会把 generator 的每个 yield 原地空转，
     // 在单个帧内反序列化聊天/朋友圈/日记/剧场/面对面等十几类模块的全部数据。
     // 总结通常紧跟在一次生成结束后触发，那一帧如果被锁死，用户切到工坊打字就会卡住甚至闪退。
+    // 强制全量总结（force，无水位线）必须看到完整历史：热窗口下 loadChatMessages
+    // 只有最近若干条，直接扫会把几千条老消息当成不存在，静默污染长期记忆。
+    // 这里按该角色涉及的会话直读 IndexedDB 全量消息，通过 chatHistoryOverride 交给扫描器。
+    const chatHistoryOverride = !afterTimestamp
+        ? await buildFullChatHistoryOverride(characterId)
+        : undefined;
     const allEntries = filterTimelineByAllowedSources(
-        await loadNativeTimelineAsync(characterId, afterTimestamp ? { afterTimestamp } : undefined),
+        await loadNativeTimelineAsync(characterId, {
+            ...(afterTimestamp ? { afterTimestamp } : {}),
+            ...(chatHistoryOverride ? { chatHistoryOverride } : {}),
+        }),
         config.shortTermAllowedSources,
     );
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, getSessionTotalMessageCount, loadOlderSessionMessagesSliceAsync, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
@@ -1198,6 +1198,29 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     );
 }));
 
+/**
+ * 进入房间时的首屏消息选取。
+ *
+ * 必须抽成模块级纯函数、由 useState 初值与切换会话 effect 共用：
+ * 两处各写一份的话，审查模式的过滤条件很容易只改一处，首帧就会闪出
+ * 撤回消息或工具调用记录。
+ *
+ * 用 CHAT_INITIAL_VISIBLE_MESSAGE_COUNT 而不是组件内的 INITIAL_LOAD——
+ * 后者声明在 useState 之后，写进初始化器会 TDZ 白屏。
+ */
+function pickInitialRoomMessages(allMsgs: ChatMessage[], inspection: boolean): ChatMessage[] {
+    if (inspection) {
+        return allMsgs
+            .filter(message => ["user", "assistant"].includes(message.role)
+                && !message.isRetracted
+                && !["tool_call", "tool_result", "memory_write_request"].includes(message.mediaType ?? ""))
+            .slice(-20);
+    }
+    return allMsgs.length > CHAT_INITIAL_VISIBLE_MESSAGE_COUNT
+        ? allMsgs.slice(-CHAT_INITIAL_VISIBLE_MESSAGE_COUNT)
+        : allMsgs;
+}
+
 export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contactCallRequest, onContactCallHandled, inspection }: ChatRoomProps) {
     const [reversePhone, setReversePhone] = useState<{ resumeId?: string; autoContinue?: boolean; replayId?:string } | null>(null);
     const [reverseInvitation, setReverseInvitation] = useState<{ resumeId?: string } | null>(null);
@@ -1213,7 +1236,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         return () => window.removeEventListener(REVERSE_OPEN_EVENT, open);
     }, [session.id, !!inspection]);
     const [liveCSS, setLiveCSS] = useState(session.customCSS || "");
-    const [messages, setMessages] = useState<ChatMessage[]>([]);
+    // 初值同步取首屏窗口，避免首帧渲染空列表（白屏半秒的另一半原因）。
+    // 与切换会话 effect 共用同一个纯函数，审查模式的过滤条件不会只改一处。
+    const [messages, setMessages] = useState<ChatMessage[]>(() =>
+        pickInitialRoomMessages(loadChatMessages(session.id), !!inspection)
+    );
+
     const [transientMessages, setTransientMessages] = useState<ChatMessage[]>([]);
     const [stickerReady, setStickerReady] = useState(false);
     const [character, setCharacter] = useState<Character | null>(() => {
@@ -1978,21 +2006,33 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
 
         // Prewarm sticker cache for all relevant characters, then load messages
         const allMsgs = loadChatMessages(session.id);
-        const inspectionMessages = inspection ? allMsgs.filter(message => ["user", "assistant"].includes(message.role) && !message.isRetracted && !["tool_call", "tool_result", "memory_write_request"].includes(message.mediaType ?? "")).slice(-20) : allMsgs;
-        const msgs = inspection ? inspectionMessages : allMsgs.length > INITIAL_LOAD ? allMsgs.slice(-INITIAL_LOAD) : allMsgs;
-        const nextHasMore = !inspection && allMsgs.length > INITIAL_LOAD;
+        const msgs = pickInitialRoomMessages(allMsgs, !!inspection);
+        // 热窗口下 allMsgs 只有最近若干条，房间真实条数可能远大于它；
+        // 只按 allMsgs.length 判 hasMore 会把「热窗口外还有历史」误判成到底。
+        const knownTotal = Math.max(allMsgs.length, getSessionTotalMessageCount(session.id));
+        const nextHasMore = !inspection && knownTotal > Math.min(INITIAL_LOAD, allMsgs.length);
         hasMoreRef.current = nextHasMore;
         setHasMore(nextHasMore);
+        // 红线 10：消息必须同步上屏。此前 setMessages 被包在 prewarmStickerCache 的
+        // .then() 里，而该函数首行是 await import()——动态导入必然异步，即使图集为空
+        // 也要等一个微任务周期，进大房间必闪白半秒。
+        needsInitialScrollRef.current = true;
+        prevMsgCountRef.current = 0;
+        visibleMessagesRef.current = msgs;
+        setMessages(msgs);
+        // 预热只做后台异步，且只预热这一屏真实用到的表情名（漏传 onlyNames
+        // 会把整本图集的 base64 一次性读进内存）。
         const charIds = session.isGroup && session.participantIds
             ? session.participantIds
             : [session.contactId];
-        Promise.all(charIds.map(id => prewarmStickerCache(id))).then(() => {
-            setStickerReady(true);
-            needsInitialScrollRef.current = true;
-            prevMsgCountRef.current = 0;
-            visibleMessagesRef.current = msgs;
-            setMessages(msgs);
-        });
+        const usedStickerNames = new Set<string>();
+        for (const msg of msgs) {
+            if (msg.mediaType === "sticker" && msg.mediaData?.label) usedStickerNames.add(msg.mediaData.label);
+        }
+        const stickerNames = [...usedStickerNames];
+        void Promise.all(charIds.map(id => prewarmStickerCache(id, stickerNames.length > 0 ? stickerNames : undefined)))
+            .then(() => { setStickerReady(true); })
+            .catch(() => { setStickerReady(true); });
 
         // If a background generation is still in progress, show loading indicator.
         // Old or expired locks are cleared so the room cannot stay frozen forever.
@@ -2174,21 +2214,56 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
         const allMsgs = loadChatMessages(session.id);
         const currentCount = messages.length;
-        const nextCount = Math.min(currentCount + LOAD_MORE_COUNT, allMsgs.length);
-        if (nextCount <= currentCount) {
-            hasMoreRef.current = false;
-            setHasMore(false);
+        const totalCount = Math.max(allMsgs.length, getSessionTotalMessageCount(session.id));
+
+        // 还没翻出内存热窗口：直接切片，零读盘。
+        if (currentCount < allMsgs.length) {
+            const nextCount = Math.min(currentCount + LOAD_MORE_COUNT, allMsgs.length);
+            const nextMessages = allMsgs.slice(-nextCount);
+            const nextHasMore = nextCount < totalCount;
+            visibleMessagesRef.current = nextMessages;
+            hasMoreRef.current = nextHasMore;
+            setHasMore(nextHasMore);
+            setMessages(nextMessages);
+            // 只要调用了 setMessages，就必须把 loadMoreScrollRestoreRef 留着：
+            // 这里把它清成 null 的话，紧随其后的 useLayoutEffect 读不到还原任务，
+            // 会落进「消息变多就贴底」那条分支，把刚翻出来的最早一页直接拽回聊天底部。
+            // loadingMoreRef 的复位交给那个 effect 在还原滚动位置之后做。
+            return;
+        }
+
+        // 已翻穿热窗口：只按需从磁盘取更早的一段拼到头部，绝不把整表读进组件常驻。
+        const offsetFromLatest = currentCount;
+        void loadOlderSessionMessagesSliceAsync(session.id, offsetFromLatest, LOAD_MORE_COUNT).then(({ messages: older, hasMore: moreOld }) => {
+            // 去重必须在 setMessages 之前算完：React 的更新函数可能被重复调用，
+            // 在更新函数里读 ref 或写 ref 都是副作用。visibleMessagesRef 由
+            // useEffect([messages]) 自动同步，这里不手写。
+            const knownIds = new Set(visibleMessagesRef.current.map(item => item.id));
+            const freshOlder = older.filter(item => !knownIds.has(item.id));
+            if (freshOlder.length === 0) {
+                // 拿回来的全是已在屏上的：没有 setMessages，也就没有渲染后的锚点还原，
+                // 这里必须自己收尾，否则翻页按钮会一直停在「加载中」。
+                hasMoreRef.current = false;
+                setHasMore(false);
+                stopLoadMoreAnchorTracking();
+                loadMoreScrollRestoreRef.current = null;
+                loadingMoreRef.current = false;
+                return;
+            }
+            setMessages(prev => {
+                const prevIds = new Set(prev.map(item => item.id));
+                return [...freshOlder.filter(item => !prevIds.has(item.id)), ...prev];
+            });
+            hasMoreRef.current = moreOld;
+            setHasMore(moreOld);
+            // 不要在这里清 loadMoreScrollRestoreRef 或复位 loadingMoreRef：
+            // 已调用 setMessages，紧接着的 useLayoutEffect 要用这份记录还原滚动位置，
+            // 并在还原之后自己复位。提前清掉就会把最早一页拽回聊天底部。
+        }).catch(() => {
             stopLoadMoreAnchorTracking();
             loadMoreScrollRestoreRef.current = null;
             loadingMoreRef.current = false;
-            return;
-        }
-        const nextMessages = allMsgs.slice(-nextCount);
-        const nextHasMore = nextCount < allMsgs.length;
-        visibleMessagesRef.current = nextMessages;
-        hasMoreRef.current = nextHasMore;
-        setHasMore(nextHasMore);
-        setMessages(nextMessages);
+        });
     }, [captureScrollAnchor, hasMore, messages.length, session.id, stopLoadMoreAnchorTracking]);
     // useLayoutEffect: runs synchronously after DOM mutation, before browser paint
     // Prevents flash of wrong scroll position, works reliably under transform: scale()

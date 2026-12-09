@@ -118,10 +118,12 @@ export async function hydrateSettingsDb(): Promise<void> {
             _regexes = regexes;
             console.log(`[SettingsDB] Loaded: ${presets.length} presets, ${worldBooks.length} worldBooks, ${regexes.length} regexes`);
         } catch (err) {
-            console.error("[SettingsDB] Failed to load from IndexedDB:", err);
-            _presets = [];
-            _worldBooks = [];
-            _regexes = [];
+            // 红线 30：读失败 ≠ 空库。此前把三份缓存清成 [] 并照样置 _hydrated = true，
+            // 之后的任何一次保存都会走 clear() + bulkPut(空)，把硬盘上的预设/世界书/
+            // 正则整表覆盖成空。这里保持未水合直接返回，让下次调用重试；未水合期间
+            // 写路径走增量 bulkPut，绝不执行 clear()。
+            console.error("[SettingsDB] Failed to load from IndexedDB, keeping unhydrated for retry:", err);
+            return;
         }
     }
     _hydrated = true;
