@@ -10,13 +10,16 @@ import {
     getThemeAssetMap,
     isAnimatedImageBlob,
     checkAnimatedAssetSize,
+    listThemeAssetIdsByType,
 } from "./theme-storage";
-import { kvGet, kvSet, registerKvMigration, isKvHydrated } from "./kv-db";
+import { kvGet, kvSet, registerKvMigration, isKvHydrated, registerPostHydrateHook } from "./kv-db";
 
 const PACKS_KEY = "ai_phone_sticker_packs_v1";
 const ASSIGN_KEY = "ai_phone_sticker_assign_v1";
 registerKvMigration(PACKS_KEY);
 registerKvMigration(ASSIGN_KEY);
+// 水合完成后自检一次：索引若被写空，从残留或素材库重建，避免表情包永久空白。
+registerPostHydrateHook(ensureStickerPacksRecovered);
 const STICKER_MAX_SIZE = 200; // px
 
 // ── Types ──
@@ -94,6 +97,74 @@ function writeAssignments(map: AssignmentMap): void {
     kvSet(ASSIGN_KEY, next);
     _assignMemoRaw = next;
     _assignMemoResult = map;
+}
+
+// ── 自检与无损恢复 ──
+
+let _lastRecoveryNote = "";
+
+function isShellJson(value: string | null): boolean {
+    if (value === null) return true;
+    const trimmed = value.trim();
+    return trimmed === "" || trimmed === "[]" || trimmed === "{}" || trimmed === "null";
+}
+
+/**
+ * 表情包自检与恢复，水合完成后调用一次。
+ *
+ * 三层兜底，顺序即优先级：
+ * 1. 已有图集 → 不动；
+ * 2. localStorage 还有非空残留副本 → 以它为准写回（切版本时旧代码可能写过 "[]"，
+ *    所以只接受非空值，空壳一律忽略）；
+ * 3. 两边都空 → 扫素材库里仍存在的 sticker 图片，重建成「恢复的表情包」。
+ *
+ * 第 3 层救不回外链表情：外链地址只存在图集索引 JSON 里，素材库没有对应记录，
+ * 索引一旦被写空就无从得知。能救的只有本地上传过的图片。
+ */
+export async function ensureStickerPacksRecovered(): Promise<void> {
+    if (typeof window === "undefined") return;
+    if (readPacks().length > 0) return;
+
+    try {
+        const residue = window.localStorage.getItem(PACKS_KEY);
+        if (!isShellJson(residue) && residue) {
+            const parsed: unknown = JSON.parse(residue);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+                writePacks(parsed as StickerPack[]);
+                _lastRecoveryNote = `已从 localStorage 残留恢复 ${parsed.length} 个图集`;
+                window.localStorage.removeItem(PACKS_KEY);
+                return;
+            }
+        }
+    } catch { /* 残留不可解析，继续走第 3 层 */ }
+
+    try {
+        const assetIds = await listThemeAssetIdsByType("sticker");
+        if (assetIds.length === 0) {
+            _lastRecoveryNote = "图集索引为空，素材库也无 sticker 图片";
+            return;
+        }
+        const recovered: StickerPack = {
+            id: `pack_recovered_${Date.now()}`,
+            name: "恢复的表情包",
+            note: "索引丢失后从本地素材自动重建，外链表情无法恢复",
+            stickers: assetIds.map((assetId, index) => ({
+                id: `stk_rec_${index}_${assetId.slice(-6)}`,
+                name: `恢复表情${index + 1}`,
+                assetId,
+            })),
+            createdAt: new Date().toISOString(),
+        };
+        writePacks([recovered]);
+        _lastRecoveryNote = `已从素材库重建 ${assetIds.length} 张表情`;
+    } catch {
+        _lastRecoveryNote = "素材库读取失败，未能重建";
+    }
+}
+
+/** 恢复摘要，供界面展示。 */
+export function getStickerRecoveryNote(): string {
+    return _lastRecoveryNote;
 }
 
 // ── Pack CRUD ──

@@ -29,12 +29,41 @@ export function registerKvMigration(lsKey: string): void {
     // If hydration already ran, this module was imported late (e.g. a lazily
     // loaded app). Migrate its key now so its localStorage data isn't stranded
     // forever — hydrateKvDb only migrates keys registered before it ran.
-    if (_hydrated) migrateLegacyKey(lsKey);
+    if (_hydrated) {
+        migrateLegacyKey(lsKey);
+        return;
+    }
+    // 水合在途：hydrateKvDb 可能已越过 _fixedKeys 循环、正卡在 await bulkPut，
+    // 此刻注册进来的 key 会被永久漏掉。等这一轮跑完补迁移一次。
+    const pending = _hydratePromise;
+    if (pending) {
+        pending.then(() => { if (_hydrated) migrateLegacyKey(lsKey); }).catch(() => {});
+    }
 }
 
 export function registerDynamicPrefix(prefix: string): void {
     _dynamicPrefixes.push(prefix);
-    if (_hydrated) migrateLegacyPrefix(prefix);
+    if (_hydrated) {
+        migrateLegacyPrefix(prefix);
+        return;
+    }
+    const pending = _hydratePromise;
+    if (pending) {
+        pending.then(() => { if (_hydrated) migrateLegacyPrefix(prefix); }).catch(() => {});
+    }
+}
+
+/**
+ * 是否是「空壳」值：空串、`[]`、`{}`、`null`。
+ *
+ * 只对 JSON 数组/对象与空串判定；普通字符串（如标记位 "1"）不算空壳。
+ * 用于防止 localStorage 里的空壳覆盖 IndexedDB 里的真实数据——切回旧版本时
+ * 旧代码可能往 localStorage 写过 "[]"，若直接迁入会把整份配置清空。
+ */
+function isShellValue(value: string | null | undefined): boolean {
+    if (value === null || value === undefined) return true;
+    const trimmed = value.trim();
+    return trimmed === "" || trimmed === "[]" || trimmed === "{}" || trimmed === "null";
 }
 
 // Migrate a single legacy localStorage key into the cache + IDB, then drop it
@@ -43,6 +72,12 @@ function migrateLegacyKey(lsKey: string): void {
     if (typeof window === "undefined") return;
     const raw = localStorage.getItem(lsKey);
     if (raw === null) return;
+    // 严禁空壳覆盖非空：IndexedDB 里已有真实数据时，localStorage 的 "[]"/"{}"
+    // 一律丢弃，只清掉这条残留，不回写。
+    if (isShellValue(raw) && !isShellValue(_cache.get(lsKey))) {
+        localStorage.removeItem(lsKey);
+        return;
+    }
     if (_cache.get(lsKey) !== raw) {
         _cache.set(lsKey, raw);
         kvDb.entries.put({ key: lsKey, value: raw }).catch(() => {});
@@ -110,6 +145,14 @@ function isAbortLikeError(err: unknown): boolean {
     );
 }
 
+/** 水合完成后要跑的一次性自检钩子（由各模块注册，避免 kv-db 反向依赖它们）。 */
+const _postHydrateHooks: Array<() => Promise<void> | void> = [];
+
+export function registerPostHydrateHook(hook: () => Promise<void> | void): void {
+    _postHydrateHooks.push(hook);
+    if (_hydrated) { void Promise.resolve().then(hook).catch(() => {}); }
+}
+
 // ── Hydration (call once at app startup) ──
 // 语义与 chat-storage 对齐：成功才置 _hydrated，失败清掉在途 promise 允许下次重试。
 // 此前失败也置 _hydrated=true：IndexedDB 一次临时读不出来，缓存就是空的，kvGet
@@ -133,6 +176,11 @@ export function hydrateKvDb(): Promise<void> {
         for (const lsKey of _fixedKeys) {
             const raw = localStorage.getItem(lsKey);
             if (raw === null) continue;
+            // 空壳不覆盖非空（见 isShellValue 注释）
+            if (isShellValue(raw) && !isShellValue(_cache.get(lsKey))) {
+                removeKeys.add(lsKey);
+                continue;
+            }
             if (_cache.get(lsKey) !== raw) {
                 batch.push({ key: lsKey, value: raw });
                 _cache.set(lsKey, raw);
@@ -146,6 +194,11 @@ export function hydrateKvDb(): Promise<void> {
             if (!k || !matchesDynamicPrefix(k)) continue;
             const raw = localStorage.getItem(k);
             if (raw !== null) {
+                // 空壳不覆盖非空（见 isShellValue 注释）
+                if (isShellValue(raw) && !isShellValue(_cache.get(k))) {
+                    removeKeys.add(k);
+                    continue;
+                }
                 if (_cache.get(k) !== raw) {
                     batch.push({ key: k, value: raw });
                     _cache.set(k, raw);
@@ -156,10 +209,15 @@ export function hydrateKvDb(): Promise<void> {
 
         if (batch.length > 0) await kvDb.entries.bulkPut(batch);
         for (const k of removeKeys) localStorage.removeItem(k);
-    })().then(() => {
+    })().then(async () => {
         _hydrated = true;
         _hydrateError = null;
         _hydratePromise = null;
+        // 自检钩子必须在 _hydrated 之后跑：各模块的写入守卫依赖这个标志，
+        // 提前跑会让恢复结果被守卫挡掉。单个钩子失败不影响其它钩子。
+        for (const hook of _postHydrateHooks) {
+            try { await hook(); } catch (err) { console.warn("[KvDB] post-hydrate hook failed:", err); }
+        }
     }).catch(err => {
         // 不向上抛：既有调用方大多不接 catch。失败状态通过 isKvHydrated() /
         // getKvHydrationError() 暴露，入口（MainApp）负责拦住用户并提供重试。

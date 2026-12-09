@@ -303,6 +303,27 @@ export async function getThemeAssetMap(ids: string[]): Promise<Record<string, st
   return map;
 }
 
+/**
+ * 列出指定类型的素材 id。
+ *
+ * 必须用 `getAllKeys()` 只读主键：素材表没有 type 索引，任何按 type 过滤的
+ * 写法（getAll / 游标 / toArray）都会把每条记录的 dataUrl 整串反序列化过来——
+ * 三四十张 GIF 就是上百 MB，当场顶穿 iOS 内存。
+ * 主键格式是 `${type}_${uuid}`，前缀即类型。
+ */
+export async function listThemeAssetIdsByType(type: ThemeAssetType): Promise<string[]> {
+  const keys = await withThemeDb(async (database) => {
+    const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+    const done = runTransactionDone(transaction);
+    const result = await runRequest(transaction.objectStore(THEME_ASSET_STORE).getAllKeys());
+    await done;
+    return result as IDBValidKey[];
+  });
+  if (!keys) return [];
+  const prefix = `${type}_`;
+  return keys.filter((key): key is string => typeof key === "string" && key.startsWith(prefix));
+}
+
 export async function readThemeAssetRecords(ids: string[]): Promise<ThemeAssetRecord[]> {
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
   return readAssetRecordsBatch(uniqueIds);

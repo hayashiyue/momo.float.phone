@@ -2313,7 +2313,12 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             return;
         }
 
-        if (needsInitialScrollRef.current && displayMessages.length > 0 && el) {
+        // 容器还没撑开（clientHeight === 0）时不能消费 needsInitialScrollRef：
+        // 首帧外层可能仍处于隐藏或布局未完成状态，此时 scrollTop = scrollHeight
+        // 等于设成 0，而且标志被消费掉后就再没人来滚到底，表现为「首次进房停在
+        // 最上面那几条、第二次进又正常」。保留标志，交给 ResizeObserver 在容器
+        // 首次拿到真实高度时补执行。
+        if (needsInitialScrollRef.current && displayMessages.length > 0 && el && el.clientHeight > 0) {
             needsInitialScrollRef.current = false;
             prevMsgCountRef.current = displayMessages.length;
             const scrollVersion = ++initialScrollVersionRef.current;
@@ -2346,6 +2351,24 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         }
         prevMsgCountRef.current = displayMessages.length;
     }, [displayMessages, flashMessageHighlight, restoreScrollAnchor, watchLoadMoreAnchorImages]);
+
+    // 首帧容器可能还没撑开（外层仍隐藏或布局未完成），上面那个 effect 会跳过触底。
+    // 这里等容器首次拿到真实高度时补执行一次，之后不再干预。
+    useEffect(() => {
+        const el = scrollRef.current;
+        if (!el || typeof ResizeObserver === "undefined") return;
+        const observer = new ResizeObserver(() => {
+            // 房间被隐藏（切走 / 退出）时 clientHeight 为 0，禁止重算滚动位置，
+            // 否则退出瞬间列表会被拽动（表现为「退出去时画面往上跳」）。
+            if (el.clientHeight === 0 || el.offsetParent === null) return;
+            if (!needsInitialScrollRef.current) return;
+            needsInitialScrollRef.current = false;
+            prevMsgCountRef.current = visibleMessagesRef.current.length;
+            el.scrollTop = el.scrollHeight;
+        });
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, []);
 
     useLayoutEffect(() => {
         if (!offlineMode) return;

@@ -19,6 +19,7 @@ import {
   writeThemeAssetRecords,
   type ThemeAssetRecord,
 } from "./theme-storage";
+import { loadStickerPacks } from "./custom-sticker-storage";
 import { loadXiaohongshuState, saveXiaohongshuState } from "./xiaohongshu-storage";
 import type { XiaohongshuNote, XiaohongshuState } from "./xiaohongshu-types";
 
@@ -726,8 +727,20 @@ export async function cleanupOrphanThemeAssets(): Promise<OrphanThemeCleanupResu
   let deletedAssets = 0;
   let freedBytes = 0;
 
+  // 表情包索引为空时，素材库里所有 sticker 图片都会被判成孤儿。索引被写空
+  // （切版本、水合竞态）和用户真删光图集，在存储层看起来一模一样，但前者
+  // 删了就永久找不回。索引为空时整类跳过，交给表情包自检去重建引用。
+  const stickerPacksEmpty = (() => {
+    try {
+      return loadStickerPacks().length === 0;
+    } catch {
+      return true;
+    }
+  })();
+
   for (const summary of summaries) {
     if (referenced.has(summary.id)) continue;
+    if (stickerPacksEmpty && summary.id.startsWith("sticker_")) continue;
     // 单个删除失败不中断整批，跳过即可（下次清理还会再见到它）
     try {
       await deleteThemeAsset(summary.id);

@@ -273,7 +273,7 @@ async function readSessionRankMeta(sessionId: string): Promise<MessageRankMeta[]
 }
 
 /** 按 id 回表取消息正文并按统一口径排序。 */
-async function readMessagesByIds(ids: string[]): Promise<ChatMessage[]> {
+export async function dbLoadMessagesByIds(ids: string[]): Promise<ChatMessage[]> {
     if (ids.length === 0) return [];
     const rows = await chatDb.messages.bulkGet(ids);
     const messages: ChatMessage[] = [];
@@ -282,6 +282,115 @@ async function readMessagesByIds(ids: string[]): Promise<ChatMessage[]> {
     }
     messages.sort(compareDbMessages);
     return messages;
+}
+
+/** 该会话的 order 是否已损坏（撞号、缺失、负数，或与时间倒挂）。 */
+function needsOrderRepair(meta: MessageRankMeta[]): boolean {
+    const seen = new Set<number>();
+    const byOrder = [...meta].sort((a, b) => {
+        if (a.order === null && b.order === null) return 0;
+        if (a.order === null) return 1;
+        if (b.order === null) return -1;
+        return a.order - b.order;
+    });
+    let prevTs: number | null = null;
+    for (const item of byOrder) {
+        if (item.order === null || item.order < 0) return true;
+        if (seen.has(item.order)) return true;
+        seen.add(item.order);
+        const ts = Date.parse(item.createdAt);
+        if (!Number.isFinite(ts)) continue;
+        if (prevTs !== null && prevTs > ts) return true;
+        prevTs = ts;
+    }
+    return false;
+}
+
+/**
+ * 找出 order 已损坏的会话。只读排序元数据，不读消息正文。
+ *
+ * 损坏来源：热窗口上线初期，删消息与跨会话合并路径会调
+ * reindexSessionMessageOrders，而它只能看到内存里最近若干条，把这些消息
+ * 重写成 0..N-1，压到库里最早那批消息前面——最新记录反而永远取不到。
+ */
+export async function dbFindSessionsNeedingOrderRepair(): Promise<string[]> {
+    const sessions = await chatDb.sessions.toArray();
+    const result: string[] = [];
+    for (const session of sessions) {
+        const meta = await readSessionRankMeta(session.id);
+        if (meta.length > 0 && needsOrderRepair(meta)) result.push(session.id);
+    }
+    return result;
+}
+
+/**
+ * 修复单个会话的 order：按 createdAt 升序重排为 0..N-1。
+ *
+ * 排序以 createdAt 为主、原 order 为辅——同一毫秒内拆出的多条气泡（一次回复
+ * 拆成文字+表情包+工具调用）时间戳完全相同，只按时间排会乱序，必须用它们
+ * 原本的 order 兜底。
+ *
+ * 写回分批（每批 300 条 bulkGet → 改 order → bulkPut）；返回值带上修好后的
+ * 热窗口 id，供调用方只回表取那 300 条，绝不整表读。
+ */
+export async function dbRepairSessionMessageOrders(sessionId: string): Promise<{
+    repaired: boolean;
+    totalCount: number;
+    maxOrder: number;
+    hotIds: string[];
+} | null> {
+    const meta = await readSessionRankMeta(sessionId);
+    if (meta.length === 0) return null;
+
+    if (!needsOrderRepair(meta)) {
+        const scannedMaxOrder = meta.reduce(
+            (max, item) => (item.order !== null && item.order > max ? item.order : max),
+            -1,
+        );
+        return {
+            repaired: false,
+            totalCount: meta.length,
+            maxOrder: Math.max(scannedMaxOrder, meta.length - 1),
+            hotIds: meta.slice(Math.max(0, meta.length - CHAT_HOT_WINDOW_SIZE)).map(item => item.id),
+        };
+    }
+
+    const ordered = [...meta].sort((a, b) => {
+        const at = Date.parse(a.createdAt);
+        const bt = Date.parse(b.createdAt);
+        const av = Number.isFinite(at) ? at : Number.MAX_SAFE_INTEGER;
+        const bv = Number.isFinite(bt) ? bt : Number.MAX_SAFE_INTEGER;
+        if (av !== bv) return av - bv;
+        if (a.order !== null && b.order !== null && a.order !== b.order) return a.order - b.order;
+        return a.id.localeCompare(b.id);
+    });
+
+    const updates: Array<{ id: string; order: number }> = [];
+    ordered.forEach((item, index) => {
+        if (item.order !== index) updates.push({ id: item.id, order: index });
+    });
+
+    const REPAIR_WRITE_CHUNK = 300;
+    for (let start = 0; start < updates.length; start += REPAIR_WRITE_CHUNK) {
+        const chunk = updates.slice(start, start + REPAIR_WRITE_CHUNK);
+        const rows = await chatDb.messages.bulkGet(chunk.map(item => item.id));
+        const nextOrderById = new Map(chunk.map(item => [item.id, item.order]));
+        const updatedRows: ChatMessage[] = [];
+        for (const row of rows) {
+            if (!row) continue;
+            const nextOrder = nextOrderById.get(row.id);
+            if (nextOrder === undefined) continue;
+            updatedRows.push({ ...row, order: nextOrder });
+        }
+        if (updatedRows.length > 0) await chatDb.messages.bulkPut(updatedRows);
+    }
+
+    return {
+        repaired: true,
+        totalCount: ordered.length,
+        maxOrder: ordered.length - 1,
+        hotIds: ordered.slice(Math.max(0, ordered.length - CHAT_HOT_WINDOW_SIZE)).map(item => item.id),
+    };
 }
 
 async function loadHotWindows(): Promise<{
@@ -303,7 +412,7 @@ async function loadHotWindows(): Promise<{
         let maxOrder: number | null = null;
 
         if (cached && cached.totalCount === totalCount && cached.hotIds.length === expected) {
-            const rows = await readMessagesByIds(cached.hotIds);
+            const rows = await dbLoadMessagesByIds(cached.hotIds);
             // 条数必须对得上：闪退时可能只落盘了部分记录，缺一条就说明清单已过期。
             if (rows.length === cached.hotIds.length) {
                 window = rows;
@@ -316,7 +425,7 @@ async function loadHotWindows(): Promise<{
             const meta = await readSessionRankMeta(session.id);
             if (meta.length === 0) continue;
             const windowIds = meta.slice(Math.max(0, meta.length - CHAT_HOT_WINDOW_SIZE)).map(item => item.id);
-            window = await readMessagesByIds(windowIds);
+            window = await dbLoadMessagesByIds(windowIds);
             const scannedMaxOrder = meta.reduce(
                 (max, item) => (item.order !== null && item.order > max ? item.order : max),
                 -1,

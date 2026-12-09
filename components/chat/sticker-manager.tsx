@@ -22,6 +22,7 @@ import {
     togglePackAssignment,
     resolvePackStickerMap,
     getCharacterPackIds,
+    getStickerRecoveryNote,
     type StickerItem,
     type StickerPack,
 } from "@/lib/custom-sticker-storage";
@@ -36,9 +37,20 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
     const [editingPack, setEditingPack] = useState<StickerPack | null>(null);
     const [showCreateDialog, setShowCreateDialog] = useState(false);
     const [deletingPackId, setDeletingPackId] = useState<string | null>(null);
+    // 图集索引被写空时，界面上要能看出表里到底还有没有数据，否则只能靠猜。
+    const [diag, setDiag] = useState<{ packs: number; stickers: number; note: string } | null>(null);
+    const [showDiag, setShowDiag] = useState(false);
 
     const refresh = () => setPacks(loadStickerPacks());
     useEffect(() => { refresh(); }, []);
+    useEffect(() => {
+        const current = loadStickerPacks();
+        setDiag({
+            packs: current.length,
+            stickers: current.reduce((sum, pack) => sum + pack.stickers.length, 0),
+            note: getStickerRecoveryNote(),
+        });
+    }, [packs]);
 
     const handleConfirmDeletePack = async () => {
         if (!deletingPackId) return;
@@ -57,7 +69,22 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
     }
 
     return (
-        <PageShell title="表情包管理" onBack={onBack} className="absolute inset-0 z-[100]">
+        <PageShell
+            title="表情包管理"
+            onBack={onBack}
+            className="absolute inset-0 z-[100]"
+            rightAction={(
+                <button
+                    type="button"
+                    aria-label="表情包状态"
+                    onClick={() => setShowDiag(true)}
+                    className="w-10 h-10 flex items-center justify-center rounded-full"
+                    style={{ color: "var(--c-text)" }}
+                >
+                    <Info size={18} strokeWidth={1.6} />
+                </button>
+            )}
+        >
             <div className="px-5 pt-4 pb-8 h-full overflow-y-auto">
                 <div className="grid grid-cols-2 gap-4">
                     {packs.map((pack, i) => {
@@ -125,7 +152,46 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
                         <span className="ts-14 font-medium text-[var(--c-text)]">新建图集</span>
                     </button>
                 </div>
+
             </div>
+
+            {showDiag && createPortal(
+                <div
+                    className="fixed inset-0 z-[200] flex items-center justify-center p-8"
+                    style={{ background: "rgba(0,0,0,0.25)" }}
+                    onClick={() => setShowDiag(false)}
+                >
+                    <div
+                        className="w-full max-w-[320px] rounded-2xl p-5"
+                        style={{ background: "var(--c-card)", color: "var(--c-text)" }}
+                        onClick={event => event.stopPropagation()}
+                    >
+                        <div className="ts-14 font-bold mb-3" style={{ color: "var(--c-text-title)" }}>表情包状态</div>
+                        <div className="ts-12 leading-relaxed whitespace-pre-line opacity-80">
+                            {`图集 ${diag?.packs ?? 0} 个 / 表情 ${diag?.stickers ?? 0} 张\n${diag?.note ? `恢复：${diag.note}` : "恢复：未触发"}`}
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                const text = `图集 ${diag?.packs ?? 0} 个 / 表情 ${diag?.stickers ?? 0} 张\n恢复：${diag?.note || "未触发"}`;
+                                void navigator.clipboard?.writeText(text).catch(() => {});
+                            }}
+                            className="mt-4 w-full py-2 rounded-xl ts-12"
+                            style={{ background: "color-mix(in srgb, var(--c-icon) 10%, transparent)" }}
+                        >
+                            复制
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setShowDiag(false)}
+                            className="mt-2 w-full py-2 rounded-xl ts-12 opacity-60"
+                        >
+                            关闭
+                        </button>
+                    </div>
+                </div>,
+                document.querySelector(".phone-shell") ?? document.body
+            )}
 
             {showCreateDialog && createPortal(
                 <CreatePackDialog

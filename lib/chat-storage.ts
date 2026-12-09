@@ -7,6 +7,7 @@ import {
     dbPutMessages, dbPutSessions, dbPutContacts, dbDeleteSession,
     dbReplaceContacts, dbReplaceSessions, dbBulkPutMessages, dbLoadSessionMessages,
     dbLoadSessionMessageSlice, CHAT_HOT_WINDOW_SIZE, writeHotIndex,
+    dbFindSessionsNeedingOrderRepair, dbRepairSessionMessageOrders, dbLoadMessagesByIds,
 } from "./chat-db";
 import { resolveUserIdentity } from "./settings-storage";
 import { loadCharacters, saveCharacters } from "./character-storage";
@@ -905,14 +906,38 @@ function rememberMessageOrder(message: ChatMessage): void {
 
 function reindexSessionMessageOrders(sessionId: string): void {
     const ordered = getSortedSessionMessages(sessionId);
+    if (ordered.length === 0) return;
     const changed = new Map<string, ChatMessage>();
 
+    // 热窗口下 _messagesCache 只有最近若干条，绝不能压成 0..N-1——
+    // 那会与库里未载入的老消息撞号，最新记录反而永远取不到（数据事故根因）。
+    // 正确做法是从窗口内最小有效序号起步：窗口消息本就比任何冷消息新。
+    const meta = _sessionTotalCountMap.get(sessionId);
+    const isHotWindow = !!meta && ordered.length < meta.totalCount;
+    let baseOrder = 0;
+    if (isHotWindow) {
+        const windowMinOrder = ordered.reduce((min, msg) => {
+            const order = getStableMessageOrder(msg);
+            if (order === null || order < 0) return min;
+            return min === null || order < min ? order : min;
+        }, null as number | null);
+        baseOrder = windowMinOrder !== null && windowMinOrder > 0
+            ? windowMinOrder
+            : Math.max(0, (meta?.maxOrder ?? 0) - ordered.length + 1);
+    }
+
     ordered.forEach((msg, index) => {
-        if (msg.order === index) return;
-        changed.set(msg.id, { ...msg, order: index });
+        const nextOrder = baseOrder + index;
+        if (msg.order === nextOrder) return;
+        changed.set(msg.id, { ...msg, order: nextOrder });
     });
 
-    _nextMessageOrderCache.set(sessionId, ordered.length);
+    const nextMaxOrder = baseOrder + ordered.length - 1;
+    const resolvedMaxOrder = meta ? Math.max(meta.maxOrder, nextMaxOrder) : nextMaxOrder;
+    if (meta) {
+        _sessionTotalCountMap.set(sessionId, { totalCount: meta.totalCount, maxOrder: resolvedMaxOrder });
+    }
+    _nextMessageOrderCache.set(sessionId, resolvedMaxOrder + 1);
     if (changed.size === 0) return;
     _messagesCache = _messagesCache.map(msg => changed.get(msg.id) || msg);
     dbPutMessages([...changed.values()]);
@@ -926,13 +951,36 @@ export function reindexSessionMessageOrdersByTime(sessionId: string): void {
             if (timeDiff !== 0) return timeDiff;
             return a.id.localeCompare(b.id);
         });
+    if (ordered.length === 0) return;
     const changed = new Map<string, ChatMessage>();
 
+    // 同 reindexSessionMessageOrders：热窗口下必须从窗口内最小序号起步，
+    // 压成 0..N-1 会与库里冷消息撞号（数据事故根因）。
+    const meta = _sessionTotalCountMap.get(sessionId);
+    const isHotWindow = !!meta && ordered.length < meta.totalCount;
+    let baseOrder = 0;
+    if (isHotWindow) {
+        const windowMinOrder = ordered.reduce((min, msg) => {
+            const order = getStableMessageOrder(msg);
+            if (order === null || order < 0) return min;
+            return min === null || order < min ? order : min;
+        }, null as number | null);
+        baseOrder = windowMinOrder !== null && windowMinOrder > 0
+            ? windowMinOrder
+            : Math.max(0, (meta?.maxOrder ?? 0) - ordered.length + 1);
+    }
+
     ordered.forEach((msg, index) => {
-        if (msg.order === index) return;
-        changed.set(msg.id, { ...msg, order: index });
+        const nextOrder = baseOrder + index;
+        if (msg.order === nextOrder) return;
+        changed.set(msg.id, { ...msg, order: nextOrder });
     });
-    _nextMessageOrderCache.set(sessionId, ordered.length);
+    const nextMaxOrder = baseOrder + ordered.length - 1;
+    const resolvedMaxOrder = meta ? Math.max(meta.maxOrder, nextMaxOrder) : nextMaxOrder;
+    if (meta) {
+        _sessionTotalCountMap.set(sessionId, { totalCount: meta.totalCount, maxOrder: resolvedMaxOrder });
+    }
+    _nextMessageOrderCache.set(sessionId, resolvedMaxOrder + 1);
 
     if (changed.size > 0) {
         _messagesCache = _messagesCache.map(msg => changed.get(msg.id) || msg);
@@ -1438,7 +1486,7 @@ function refreshSessionPreviewMetadata(sessions: ChatSession[]): NormalizedList<
 export function hydrateChatStorage(): Promise<void> {
     if (_hydrated || typeof window === "undefined") return Promise.resolve();
     if (_hydratePromise) return _hydratePromise;
-    _hydratePromise = initChatDb().then(data => {
+    _hydratePromise = initChatDb().then(async data => {
         const normalizedToolHistory = normalizeLegacyTextToolHistory(data.messages);
         _messagesCache = normalizedToolHistory.items;
         // 热窗口只载入每个会话最近若干条，发号必须用磁盘侧的真实 maxOrder 起步，
@@ -1461,7 +1509,15 @@ export function hydrateChatStorage(): Promise<void> {
         _sessionsCache = refreshedSessions.items;
         if (normalizedContacts.changed) dbReplaceContacts(normalizedContacts.items);
         if (normalizedSessions.changed || redirectedMessages > 0 || refreshedSessions.changed) dbReplaceSessions(refreshedSessions.items);
+        // 修复被热窗口重排写坏的 order。必须在 _hydrated 之前完成，否则业务层并发写入会互相覆盖。
+        // 修复失败不能连坐：抛错会跳进外层 catch，让 _hydrated 永远为 false、整个聊天存储锁死。
+        try {
+            await repairBrokenSessionOrders();
+        } catch (err) {
+            console.warn("[ChatStorage] repairBrokenSessionOrders failed:", err);
+        }
         _hydrated = true;
+        scheduleHotIndexSync();
     }).catch(err => {
         console.warn("[ChatStorage] hydration failed, will retry on next call:", err);
         _hydratePromise = null;
@@ -1473,8 +1529,52 @@ export function isChatStorageHydrated(): boolean {
     return _hydrated;
 }
 
+/** 一次性修复标记：扫过一遍就不再重复扫，否则每次开屏都要把整库元数据读一遍。 */
+const ORDER_SCAN_FLAG_KEY = "ai_phone_chat_order_scan_v1";
+
+function readOrderScanFlag(): boolean {
+    if (typeof window === "undefined") return false;
+    try { return window.localStorage.getItem(ORDER_SCAN_FLAG_KEY) === "1"; } catch { return false; }
+}
+
+function writeOrderScanFlag(): void {
+    if (typeof window === "undefined") return;
+    try { window.localStorage.setItem(ORDER_SCAN_FLAG_KEY, "1"); } catch { /* 配额满只是下次重扫 */ }
+}
+
 function _loadAllMessages(): ChatMessage[] {
     return _messagesCache;
+}
+
+/** 启动阶段修复 order 损坏的会话，并同步计数、发号、热窗口与会话摘要。 */
+async function repairBrokenSessionOrders(): Promise<void> {
+    if (readOrderScanFlag()) return;
+    const brokenIds = await dbFindSessionsNeedingOrderRepair();
+    if (brokenIds.length === 0) {
+        writeOrderScanFlag();
+        return;
+    }
+    for (const sessionId of brokenIds) {
+        const result = await dbRepairSessionMessageOrders(sessionId);
+        if (!result) continue;
+        _sessionTotalCountMap.set(sessionId, { totalCount: result.totalCount, maxOrder: result.maxOrder });
+        _nextMessageOrderCache.set(sessionId, result.maxOrder + 1);
+        // 只取修好后的热窗口，绝不 dbLoadSessionMessages 全表读：
+        // 1.4 万条会话一次性读约 284MB，开屏直接闪退。
+        const windowMessages = await dbLoadMessagesByIds(result.hotIds);
+        _messagesCache = _messagesCache.filter(m => m.sessionId !== sessionId).concat(windowMessages);
+        const last = [...windowMessages].reverse().find(m => isSessionPreviewCandidate(m));
+        const sessIdx = _sessionsCache.findIndex(s => s.id === sessionId);
+        if (sessIdx !== -1 && last) {
+            _sessionsCache[sessIdx].lastMessageId = last.id;
+            _sessionsCache[sessIdx].lastMessagePreview = getChatMessagePreview(last);
+            _sessionsCache[sessIdx].updatedAt = last.createdAt;
+        }
+    }
+    messagePositionsBySession.clear();
+    _sortedPositionsBySession.clear();
+    dbReplaceSessions(_sessionsCache);
+    writeOrderScanFlag();
 }
 
 // ── CRUD for Contacts ─────────────────────────
@@ -2228,7 +2328,8 @@ export function deleteChatMessagesByIds(sessionId: string, messageIds: string[])
     noteSessionMessagesRemoved(sessionId, deletedIds.length);
     syncDeletedResponseBatchMetadata(deletedMessages);
     dbDeleteMessagesByIds(deletedIds);
-    reindexSessionMessageOrders(sessionId);
+    // 删消息不得重排 order（红线 38）：保留空洞、只扣减 totalCount，
+    // maxOrder 只增不减。
     scheduleHotIndexSync();
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
@@ -2388,7 +2489,7 @@ export function clearChatSessionToolHistory(sessionId: string): ClearChatSession
     if (deletedIds.size > 0) dbDeleteMessagesByIds([...deletedIds]);
     if (cleanedMessages.length > 0) dbPutMessages(cleanedMessages);
     if (deletedIds.size > 0) scheduleHotIndexSync();
-    if (deletedIds.size > 0) reindexSessionMessageOrders(sessionId);
+    // 清工具历史不得重排 order（红线 38）：保留空洞、只扣减 totalCount。
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
     const sessions = loadChatSessions();
