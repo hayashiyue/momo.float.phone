@@ -11,7 +11,7 @@ import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { sha256TextHex } from "./sha256-stream";
 import { faceCropPixels, type FaceCrop } from "./face-crop";
 import { descriptionNeedsUserReference } from "./image-reference-selection";
-import { cleanImageBase64, extractGeneratedImage, readImageStreamResult } from "./image-generation-response";
+import { cleanImageBase64, extractGeneratedImage, readImageStreamResult, IMAGE_STREAM_DIRECT_TIMEOUTS, type ImageStreamTimeoutOptions } from "./image-generation-response";
 import {
   NOVELAI_COMMON_MODELS,
   NOVELAI_DEFAULT_RESOLUTION,
@@ -361,7 +361,13 @@ async function fetchImageUrlAsBase64(url: string, signal?: AbortSignal): Promise
   return readImage(response);
 }
 
-async function parseImageGenerationResponse(res: Response, controller: AbortController, resultKey: string, signal?: AbortSignal): Promise<ImageGenerationApiResponse> {
+async function parseImageGenerationResponse(
+  res: Response,
+  controller: AbortController,
+  resultKey: string,
+  signal?: AbortSignal,
+  streamTimeouts?: ImageStreamTimeoutOptions,
+): Promise<ImageGenerationApiResponse> {
   throwIfAborted(controller.signal);
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
 
@@ -377,7 +383,7 @@ async function parseImageGenerationResponse(res: Response, controller: AbortCont
     throw new Error(`生图 API 错误 ${res.status}: ${text.slice(0, 160)}`);
   }
   const data = contentType.includes("text/plain")
-    ? await readImageStreamResult(res, controller)
+    ? await readImageStreamResult(res, controller, streamTimeouts)
     : await res.json().catch(error => {
       if (error instanceof TypeError) throw error;
       throw new Error(`生图接口未返回可读取的图片结果（HTTP ${res.status}）`);
@@ -495,7 +501,9 @@ async function generateImageDirect(params: {
   const totalTimer = setTimeout(() => controller.abort(), 360_000);
   try {
     const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
-    return await parseImageGenerationResponse(res, controller, resultKey, signal);
+    // 直连上游是「攒完整张图才吐一次」，静默期就是生成耗时：用放宽的 180s idle / 360s 总时限，
+    // 否则 25s idle 会在图生成完之前 abort（WebKit 上还会被误报成「响应不完整」）。
+    return await parseImageGenerationResponse(res, controller, resultKey, signal, IMAGE_STREAM_DIRECT_TIMEOUTS);
   } catch (error) {
     throwIfAborted(signal);
     if (controller.signal.aborted && !pendingResult(resultKey)) {

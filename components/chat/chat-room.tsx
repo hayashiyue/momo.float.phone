@@ -1598,17 +1598,47 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         const firstVisibleIndex = firstVisibleId
             ? allMsgs.findIndex(msg => msg.id === firstVisibleId)
             : -1;
+
+        // 已翻页翻出热窗口之外的冷消息：热窗口里找不到首条可见消息。
+        // 此时若按 allMsgs.length - currentVisibleCount 回退，就会退回纯热窗口，
+        // 刚翻出来的旧消息当场消失、hasMore 被误置 false——表现为「记录往上窜」。
+        // 保留热窗口之前的冷消息前缀，与最新热窗口按 id 去重后拼接。
+        if (firstVisibleIndex < 0 && visibleStoredMessages.length > 0) {
+            const hotIds = new Set(allMsgs.map(msg => msg.id));
+            // 只有「严格早于热窗口首条」的才是真冷消息。仅用「不在热窗口里」判定会误伤：
+            // 用户删掉当前屏第一条后，它已不在 allMsgs 中，会被当成冷消息复活拼回列表头部。
+            const windowHead = allMsgs[0];
+            const coldPrefix = visibleStoredMessages.filter(msg =>
+                !hotIds.has(msg.id) && (!windowHead || compareChatMessages(msg, windowHead) < 0)
+            );
+            if (coldPrefix.length > 0) {
+                const merged = [...coldPrefix, ...allMsgs];
+                const knownTotal = Math.max(allMsgs.length, getSessionTotalMessageCount(session.id));
+                return {
+                    nextMessages: merged,
+                    nextHasMore: knownTotal > merged.length,
+                };
+            }
+        }
+
         const startIndex = firstVisibleIndex >= 0
             ? firstVisibleIndex
             : Math.max(0, allMsgs.length - currentVisibleCount);
 
+        const knownTotal = Math.max(allMsgs.length, getSessionTotalMessageCount(session.id));
         return {
             nextMessages: allMsgs.slice(startIndex),
-            nextHasMore: startIndex > 0,
+            // 翻到热窗口边界（startIndex === 0）时 allMsgs 只是热窗口，库里可能还有更多历史，
+            // 不能只看 startIndex，否则「查看更多」按钮会提前消失。
+            nextHasMore: startIndex > 0 || knownTotal > allMsgs.length,
         };
-    }, [!!inspection]);
+    }, [!!inspection, session.id]);
 
     const applyStoredMessageWindow = useCallback((allMsgs: ChatMessage[]) => {
+        // 后台同步（跨端更新 / 追问 / 背景完成等）不是翻页：此时残留的翻页还原记录
+        // 会被随后的 useLayoutEffect 当成「刚翻页」消费掉，用旧 scrollHeight 算出负差值，
+        // 表现为列表往上窜。翻页进行中禁止清（红线 14），只在非翻页时清理。
+        if (!loadingMoreRef.current) loadMoreScrollRestoreRef.current = null;
         const { nextMessages, nextHasMore } = selectStoredMessageWindow(allMsgs);
         visibleMessagesRef.current = nextMessages;
         hasMoreRef.current = nextHasMore;
@@ -2002,6 +2032,9 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         setShowConfirmMultiDelete(false);
         setEditingOfflineTarget(null);
         setEditingOfflineContent("");
+        // 上一个房间可能已经预热完成，这里必须归零，否则切房时 stickerReady 仍在
+        // true 状态会立刻触发一次补底，把新房间的滚动位置拽到底部。
+        setStickerReady(false);
         setOfflineTurns(loadChatOfflineTurns(session.id));
 
         // Prewarm sticker cache for all relevant characters, then load messages
@@ -2323,22 +2356,23 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
             prevMsgCountRef.current = displayMessages.length;
             const scrollVersion = ++initialScrollVersionRef.current;
 
-            // Wait for all images inside the scroll container to finish loading, then scroll once
+            // 首帧必须先同步贴底，不能等图片加载：
+            //  1) 停在 scrollTop=0 时，屏幕外的 <img loading="lazy"> 根本不会发请求，
+            //     load 事件永不触发，等图逻辑就把房间永久钉在顶部；
+            //  2) 表情气泡首帧是矮的文字兜底，预热完成后集体撑高，若不先贴底，
+            //     首帧画出来的位置本身就是错的。
+            el.scrollTop = el.scrollHeight;
+
+            // 贴底之后再等图：图片到达会继续撑高容器，需要补一次贴底。
             const imgs = Array.from(el.querySelectorAll("img"));
             const pending = imgs.filter(img => !img.complete);
-            console.log(`[SCROLL] imgs total=${imgs.length}, pending=${pending.length}`);
-
-            if (pending.length === 0) {
-                el.scrollTop = el.scrollHeight;
-                console.log(`[SCROLL] done (no pending), sH=${el.scrollHeight}`);
-            } else {
+            if (pending.length > 0) {
                 let loaded = 0;
                 const onDone = () => {
                     loaded++;
                     if (loaded >= pending.length) {
                         if (initialScrollVersionRef.current !== scrollVersion || loadingMoreRef.current) return;
                         el.scrollTop = el.scrollHeight;
-                        console.log(`[SCROLL] done (all loaded), sH=${el.scrollHeight}`);
                     }
                 };
                 for (const img of pending) {
@@ -2389,6 +2423,19 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
         el.addEventListener("scroll", onScroll, { passive: true });
         return () => el.removeEventListener("scroll", onScroll);
     }, []);
+
+    // 表情包缓存预热完成后，气泡从「[表情包名]」文字兜底换成真实图片，高度会从约 36px
+    // 涨到 128px。此时 displayMessages 没变、首屏贴底标志也已被消费，没有这层补偿
+    // 就会停在半空（表现为「进房闪一下、记录往上窜」）。仅当用户本来就停在底部附近
+    // 且不在翻页中才补，避免把正在看历史的人拽回去。
+    useLayoutEffect(() => {
+        if (!stickerReady) return;
+        const el = scrollRef.current;
+        if (!el || el.clientHeight === 0 || el.offsetParent === null) return;
+        if (loadingMoreRef.current || !isNearBottomRef.current) return;
+        el.scrollTop = el.scrollHeight;
+    }, [stickerReady]);
+
     // 只在接近底部时才跟随，且用 rAF 合并到下一帧，避免每帧 setState 后 layout 抖动
     const streamFollowRef = useRef(0);
     const followStreamScroll = useCallback(() => {

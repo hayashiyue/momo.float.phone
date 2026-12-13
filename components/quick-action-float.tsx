@@ -110,7 +110,8 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         const nextCharacters = loadCharacters();
         setConfig(loadBindingConfig());
         // 展示按名称排序；写回仍以 loadApiConfigs() 原始顺序为骨架（见 updateApiModel）
-        setApiConfigs(sortApiConfigsByName(loadApiConfigs()));
+        // 已隐藏的 API 不出现在悬浮球的下拉里（设置页仍可见可取消）。
+        setApiConfigs(sortApiConfigsByName(loadApiConfigs().filter(c => c.hidden !== true)));
         setApiGroups(loadApiGroups());
         setImageSettings(loadImageGenerationSettings());
         // 世界书同样按当前排序模式重排：与 API 设置页、全局绑定页三处口径一致。
@@ -285,7 +286,8 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
             const stored = loadApiConfigs();
             const next = stored.map(api => api.id === configId ? { ...api, groupId: groupId || "" } : api);
             saveApiConfigs(next);
-            setApiConfigs(sortApiConfigsByName(next));
+            // 展示副本必须继续排除隐藏项，否则归组后隐藏的 API 会当场弹回下拉
+            setApiConfigs(sortApiConfigsByName(next.filter(c => c.hidden !== true)));
             setApiGroups(loadApiGroups());
         },
     });
@@ -342,7 +344,8 @@ export function QuickActionFloat({ combined = false }: { combined?: boolean } = 
         const stored = loadApiConfigs();
         const nextStored = stored.map(api => api.id === activeApiConfig.id ? { ...api, defaultModel: model } : api);
         saveApiConfigs(nextStored);
-        setApiConfigs(sortApiConfigsByName(nextStored));
+        // 同上：写库用全量骨架，展示副本仍要排除隐藏项
+        setApiConfigs(sortApiConfigsByName(nextStored.filter(c => c.hidden !== true)));
         setModelStatus({ success: true, message: `已选择模型：${model}` });
     }, [activeApiConfig]);
 

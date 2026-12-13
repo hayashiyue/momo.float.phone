@@ -29,6 +29,8 @@ export type PerfTrace = {
     roomCount: number;
     /** 本地准备各段耗时（毫秒） */
     segments: Record<PerfTraceSegmentKey, number>;
+    /** 记忆段里「等向量 API」的网络耗时（毫秒，已从 segments.memory 中扣除） */
+    memoryNetMs?: number;
     /** 本地准备总耗时 = 各段之和（毫秒） */
     localMs: number;
     /** 请求发出到响应返回的总耗时（毫秒）；未发出时为 null */
@@ -47,6 +49,8 @@ export type PerfTrace = {
     presetChars?: number;
     /** 命中的世界书，逐本记录名称与字符数——用户要据此判断留哪本、删哪本 */
     worldBooks?: { name: string; chars: number }[];
+    /** 本轮实际注入的世界书字数（与上面「全书字数」区分：后者含未触发的条目） */
+    worldBookInjectedChars?: number;
     /** 规模账单（字符数，中文约 1 字符 ≈ 1 token） */
     chars?: {
         total: number;
@@ -145,6 +149,7 @@ export function recordPerfTrace(entry: PerfTrace): void {
             source: String(entry.source || "未知"),
             roomCount: safeMs(entry.roomCount),
             segments,
+            memoryNetMs: typeof entry.memoryNetMs === "number" ? safeMs(entry.memoryNetMs) : undefined,
             localMs,
             apiMs: typeof entry.apiMs === "number" && Number.isFinite(entry.apiMs) ? safeMs(entry.apiMs) : null,
             aborted: entry.aborted === true,
@@ -157,6 +162,9 @@ export function recordPerfTrace(entry: PerfTrace): void {
                 ? entry.worldBooks
                     .filter((book): book is { name: string; chars: number } => Boolean(book) && typeof book.name === "string")
                     .map(book => ({ name: book.name, chars: safeMs(book.chars) }))
+                : undefined,
+            worldBookInjectedChars: typeof entry.worldBookInjectedChars === "number"
+                ? safeMs(entry.worldBookInjectedChars)
                 : undefined,
             chars: entry.chars ? {
                 total: safeMs(entry.chars.total),
@@ -287,7 +295,11 @@ function buildPerfTraceSection(trace: PerfTrace): PerfTraceSection {
     header.push(`手机准备：${trace.localMs}ms${localMark}`);
     header.push(`  扫描其它应用 ${mark(seg.timeline)}`);
     header.push(`  取聊天记录 ${mark(seg.shortTerm)}`);
-    header.push(`  查记忆 ${mark(seg.memory)}`);
+    // 向量召回的等待时间单独标注：它属于「等服务器」而不是「手机被占」，
+    // 混在本地耗时里会让人误判成手机卡顿。
+    header.push(trace.memoryNetMs && trace.memoryNetMs > 0
+        ? `  查记忆 ${mark(seg.memory)}（另等向量 API ${formatPerfMs(trace.memoryNetMs)}）`
+        : `  查记忆 ${mark(seg.memory)}`);
     header.push(`  拼提示词 ${mark(seg.assemble)}`);
     header.push(`等待模型：${trace.pending ? "请求中（若停在此态说明期间闪退）" : trace.apiMs == null ? "未返回" : formatPerfMs(trace.apiMs)}${trace.aborted ? "（异常收尾）" : ""}`);
 
@@ -307,7 +319,13 @@ function buildPerfTraceSection(trace: PerfTrace): PerfTraceSection {
             presetLine = `  预设 ${fmtTok(charsToTok(c.preset))} tok`;
         }
         if (trace.worldBooks && trace.worldBooks.length > 0) {
-            worldBookLine = `  世界书 ${fmtTok(charsToTok(c.worldBook))} tok · ${trace.worldBooks.length} 本`;
+            // 两个数并列：前者是本轮真正注入的（能指导取舍），后者是绑定书总字数（参考）。
+            // 只显示总字数会让人以为「世界书吃了 50k」，其实大半条目没触发。
+            const injected = trace.worldBookInjectedChars;
+            const totalBookChars = trace.worldBooks.reduce((sum, book) => sum + book.chars, 0);
+            worldBookLine = injected != null
+                ? `  世界书 ${fmtTok(charsToTok(injected))} tok（注入）· ${trace.worldBooks.length} 本 · 全书 ${fmtTok(charsToTok(totalBookChars))} tok`
+                : `  世界书 ${fmtTok(charsToTok(c.worldBook))} tok · ${trace.worldBooks.length} 本`;
             for (const book of trace.worldBooks) {
                 worldBookDetail.push({ tok: fmtTok(charsToTok(book.chars)), name: book.name });
             }

@@ -1045,8 +1045,12 @@ export function ensureGlobalBindingDefaults(): void {
     let changed = false;
 
     const apiConfigs = loadApiConfigs();
-    if (apiConfigs.length > 0 && !apiConfigs.some(c => c.id === global.apiConfigId)) {
-        global.apiConfigId = apiConfigs[0].id;
+    // 默认绑定只从「未隐藏」的配置里挑。隐藏只对未绑定的配置开放，所以这里的
+    // apiConfigId 不可能指向隐藏项；过滤只是防止「全部 API 都被隐藏」时把隐藏项
+    // 设成默认值。
+    const visibleApiConfigs = apiConfigs.filter(c => c.hidden !== true);
+    if (visibleApiConfigs.length > 0 && !apiConfigs.some(c => c.id === global.apiConfigId)) {
+        global.apiConfigId = visibleApiConfigs[0].id;
         changed = true;
     }
     const imageSettings = loadImageGenerationSettings();
@@ -1113,6 +1117,30 @@ export function removeApiConfigReferences(apiConfigId: string): void {
         }
     }
     if (changed) saveBindingConfig(next);
+}
+
+/**
+ * 该 API 是否被任何绑定引用（全局默认、分应用默认、角色默认、角色分应用覆盖、五个辅助槽）。
+ * 「隐藏」只对未被使用的配置开放：正在用的配置一旦隐藏，下拉里又看不到它，
+ * 用户就既选不到也取消不了，等于把绑定锁死在暗处。所以隐藏前必须先解绑。
+ */
+export function isApiConfigBound(apiConfigId: string): boolean {
+    const config = loadBindingConfig();
+    const hits = (slot: BindingSlot | undefined): boolean => slot?.apiConfigId === apiConfigId;
+    if (hits(config.globalDefaults)) return true;
+    if (config.appDefaults && Object.values(config.appDefaults).some(hits)) return true;
+    for (const binding of config.characterBindings) {
+        if (hits(binding.defaults)) return true;
+        if (Object.values(binding.appOverrides ?? {}).some(hits)) return true;
+    }
+    const auxFields = [
+        "memorySummaryApiConfigId",
+        "embeddingApiConfigId",
+        "mascotApiConfigId",
+        "qaApiConfigId",
+        "reasoningTranslateApiConfigId",
+    ] as const;
+    return auxFields.some(field => config[field] === apiConfigId);
 }
 
 export function getCharacterBinding(config: BindingConfig, characterId: string): CharacterBinding {

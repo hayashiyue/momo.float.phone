@@ -66,6 +66,7 @@ import { extractFinishReason } from "./api-helpers";
 import { fetchLlmPayload } from "./llm-http";
 import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
+import { consumeEmbeddingNetworkMs } from "./memory-embedding";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
 import { loadNativeTimelineAsync, prepareShortTermContext } from "./short-term-assembler";
@@ -158,8 +159,36 @@ function dataUrlToBlob(dataUrl: string): Blob | null {
     }
 }
 
+/**
+ * 栅格化失败时的原图直传上限。
+ *
+ * 原实现兜底是 blobToDataUrl(blob)：解码失败（大图在 iOS 上直接抛）、canvas 拿不到
+ * 2d 上下文（内存紧张时返回 null）、canvasToBlob 返回 null，任一情况都会把未经缩放
+ * 的原始文件整个转成 base64 塞进请求。一张 4MB 照片 base64 约 5.5MB 字符，被服务商
+ * 按文本折算后足以把上下文顶到几十万 token（模型直接报 context length exceeded）。
+ * 超过该体积一律放弃这张图，宁可少一张图，也不能让整轮请求爆掉。
+ */
+const ORIGINAL_IMAGE_FALLBACK_LIMIT = 200 * 1024;
+
+/**
+ * 正文里内嵌的裸 base64 图片（多发图插件把 data:image/... 直接写进消息文本）。
+ *
+ * 这类串不会进 mediaUrl，因此绕过了识图张数上限与 512px 压缩，被服务商按纯文本
+ * 分词后单张就是几十万 token（模型直接报上下文超限）。只匹配足够长的串，
+ * 避免误伤正文里偶然出现的短 data: 片段。
+ */
+const INLINE_IMAGE_DATA_URL_PATTERN = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{1024,}/gi;
+
+function stripInlineImageDataUrlsFromText(text: string): string {
+    if (!text || !text.includes("data:image/")) return text;
+    return text.replace(INLINE_IMAGE_DATA_URL_PATTERN, "[图片]");
+}
+
 export async function readCompressedImageDataUrl(blob: Blob): Promise<string> {
-    return (await rasterizeImageBlobToJpegDataUrl(blob)) ?? blobToDataUrl(blob);
+    const compressed = await rasterizeImageBlobToJpegDataUrl(blob);
+    if (compressed) return compressed;
+    if (blob.size > ORIGINAL_IMAGE_FALLBACK_LIMIT) return "";
+    return blobToDataUrl(blob);
 }
 
 async function rasterizeImageBlobToJpegDataUrl(blob: Blob): Promise<string | null> {
@@ -266,8 +295,12 @@ async function fetchRemoteImageBlob(url: string): Promise<Blob | null> {
 const _visionCache = new Map<string, string>();
 // 识图上限 1~2 张，4 条足以覆盖本轮与上轮两张图及其压缩结果。
 const _visionCacheMax = 4;
-/** 小于该体积的 data:image/jpeg 直接复用，跳过重复解码 */
-const SMALL_JPEG_REUSE_LIMIT = 180 * 1024;
+/**
+ * 小于该体积的 data:image/jpeg 直接复用，跳过重复解码。
+ * 512px / quality 0.72 压出来通常几十 KB；180KB（约 135KB 二进制）远超实际所需，
+ * 等于白放过一批本该压的图。收紧到 64KB。
+ */
+const SMALL_JPEG_REUSE_LIMIT = 64 * 1024;
 
 function visionCacheKey(imageRef: string): string {
     return `${imageRef.length}:${imageRef.slice(0, 128)}:${imageRef.slice(-96)}`;
@@ -309,6 +342,8 @@ export async function resolveCompressedImageDataUrl(imageRef: string): Promise<s
         const result = await loadMediaBlob(imageRef);
         if (!result) return null;
         const compressedRef = await readCompressedImageDataUrl(result.blob);
+        // 空串代表「压缩失败且原图过大，已放弃这张图」，不能当成有效结果缓存。
+        if (!compressedRef) return null;
         visionCacheSet(imageRef, compressedRef);
         return compressedRef;
     }
@@ -321,6 +356,7 @@ export async function resolveCompressedImageDataUrl(imageRef: string): Promise<s
         const blob = dataUrlToBlob(imageRef);
         if (!blob) return imageRef;
         const compressed = await readCompressedImageDataUrl(blob);
+        if (!compressed) return null;
         visionCacheSet(key, compressed);
         return compressed;
     }
@@ -878,13 +914,17 @@ async function readSseStream(
     providerKind: ChatCompletionStreamResult["providerKind"],
     callbacks?: ChatCompletionStreamCallbacks,
     stripTimestamps = true,
-): Promise<{ content: string; rawResponse: string }> {
+): Promise<{ content: string; rawResponse: string; salvageText: string }> {
     if (!response.body) throw new ChatEngineError("流式响应没有 body。");
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     let content = "";
     let rawResponse = "";
+    // 抢救专用副本：rawResponse 只留前 64KB 给调试快照，而中转站回整段 JSON 时正文
+    // 可能远超这个长度，拿截断的头部去 JSON.parse 必然失败，等于把已付费的响应丢掉。
+    // 这份只在「一个增量都没解析出来」时才会用上，正常流式下解析出首个增量即停止累积。
+    let salvageBuffer = "";
     // 时间戳剥离器会一直扣住流尾巴的 64 个字符等括号闭合，流结束才吐出来。
     // 要求"所见即模型所写"的调用方（独家特调）把它整个关掉：增量来一个字出一个字，
     // 否则模型在末尾写机括标记行（〔记〕这类）时，整行都压在扣留窗里，看起来像卡死。
@@ -910,6 +950,8 @@ async function readSseStream(
     const handleEvent = async (eventText: string) => {
         // 原始流只为调试快照保留头部：长输出整条累积会把低内存设备的 WebView 顶爆
         if (rawResponse.length < 65_536) rawResponse += `${eventText}\n`;
+        // 零增量抢救副本：一旦已经解析出正文就不再累积，避免白占内存
+        if (!content) salvageBuffer += `${eventText}\n`;
         for (const parsed of sseParser.pushEvent(eventText)) {
             await handleParsed(parsed);
         }
@@ -937,7 +979,50 @@ async function readSseStream(
         content += finalContent;
         await callbacks?.onDelta?.(finalContent);
     }
-    return { content, rawResponse };
+    // salvageBuffer 一并返回：外层零增量抢救要用完整原文，不能拿 rawResponse 那个
+    // 只为调试快照保留的 64KB 头部。已解析出正文时它是空串，调用方优先用 rawResponse。
+    return { content, rawResponse, salvageText: content.trim() ? "" : salvageBuffer };
+}
+
+/**
+ * 流式请求零增量时的抢救：上游可能返回的是普通 JSON（对 stream:true 不认），
+ * 也可能返回错误体。既然这次请求已经 200 并扣了费，就尽量把内容解析出来用掉，
+ * 而不是直接报错让用户重发一次再扣一遍。
+ */
+function salvageNonStreamBody(
+    rawResponse: string,
+    providerKind: LlmProviderKind,
+): { content: string; reasoning?: string; error?: string } | null {
+    const text = rawResponse.trim();
+    if (!text) return null;
+    // SSE 帧拼起来不是合法 JSON，取出最后一个 data: 载荷再试
+    const candidates = [text];
+    const dataLines = text.split("\n").filter(line => line.trim().startsWith("data:"));
+    if (dataLines.length > 0) {
+        const joined = dataLines.map(line => line.trim().slice(5).trim()).filter(Boolean).join("");
+        if (joined) candidates.push(joined);
+    }
+    for (const candidate of candidates) {
+        try {
+            const parsed: unknown = JSON.parse(candidate);
+            const result = parseProviderResponse(providerKind, parsed);
+            if (result.content?.trim()) {
+                return { content: result.content, reasoning: result.reasoning || undefined };
+            }
+            // 200 包错误体：把上游原话给用户看，比「没有解析到文本增量」有用得多
+            const record = parsed as { error?: unknown; message?: unknown };
+            const detail = record?.error;
+            const message = typeof detail === "string"
+                ? detail
+                : (detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string")
+                    ? String((detail as { message?: unknown }).message)
+                    : typeof record?.message === "string" ? record.message : "";
+            if (message) return { content: "", error: message };
+        } catch {
+            // 继续试下一个候选
+        }
+    }
+    return null;
 }
 
 export async function sendLLMStreamRequest(
@@ -994,9 +1079,22 @@ export async function sendLLMStreamRequest(
                 await (pluginCallbacks ?? callbacks)?.onReasoningDelta?.(text);
             },
         };
-        const { content: streamedContent, rawResponse } = await readSseStream(response, request.providerKind, streamLogCallbacks, !options?.skipTimestampStrip);
+        let { content: streamedContent, rawResponse, salvageText } = await readSseStream(response, request.providerKind, streamLogCallbacks, !options?.skipTimestampStrip);
         if (!streamedContent.trim()) {
-            throw new ChatEngineError("流式响应没有解析到文本增量。");
+            // 零增量说明上游已经返回了 200 并处理完这次请求（额度已扣），
+            // 绝不能重发。先尽量把这次响应的内容捞出来，别让这份钱白花：
+            // 不少中转对 stream:true 不认，直接回一个普通 JSON 的完整结果。
+            const salvaged = salvageNonStreamBody(salvageText || rawResponse, request.providerKind);
+            if (salvaged?.content) {
+                streamedContent = salvaged.content;
+                if (salvaged.reasoning) {
+                    // 走回调而不是直接赋值：onReasoningDelta 内部是累加，直接赋完再回调会翻倍。
+                    try { await streamLogCallbacks.onReasoningDelta?.(salvaged.reasoning); } catch { /* 回调异常不影响主流程 */ }
+                }
+            } else {
+                // 报错原样透传：上游写了什么就显示什么，不自己编文案。
+                throw new ChatEngineError(salvaged?.error || "API 返回 200 但内容为空");
+            }
         }
         let rawOutput = options?.skipTimestampStrip ? streamedContent.trim() : stripHallucinatedTimestamps(streamedContent.trim());
         // 与 sendLLMRequest 一致：调用方要求时把思维链拼成 <think> 块放在正文前（剧情模式用）
@@ -1095,13 +1193,16 @@ export async function sendLLMRequestPreferStream(
  */
 function shouldFallbackToNonStream(error: unknown): boolean {
     const message = error instanceof Error ? error.message : String(error);
-    // 200 但没有解析到任何文本增量：对方返回的是普通 JSON，不是 SSE
-    if (message.includes("流式响应没有解析到文本增量")) return true;
+    // 绝不因「零增量」重发。HTTP 200 意味着上游已经处理完这次请求、额度已经扣了，
+    // 再发一次就是同样的钱付两遍。零增量的处理见 sendLLMStreamRequest 里的
+    // salvageNonStreamBody：先试着把这次响应当普通 JSON 解析出来用掉。
     const statusMatch = /API Stream Error (\d{3})/.exec(message);
     if (!statusMatch) return false;
     const status = Number(statusMatch[1]);
-    // 400/405/415/422：请求本身不被接受，通常是接口不认 stream 参数
-    return status === 400 || status === 405 || status === 415 || status === 422;
+    // 400/404/405/415/422：请求本身不被接受，通常是接口不认 stream 参数或路径不对，
+    // 这类请求不会被上游处理，重发不会重复计费。
+    // 200 只可能来自「200 但响应体是错误 JSON」，那种上游已经处理过，不重发。
+    return status === 400 || status === 404 || status === 405 || status === 415 || status === 422;
 }
 
 /**
@@ -2141,7 +2242,12 @@ export async function buildChatPromptMessages(
     // 中间让一帧，按钮点击与渲染才有机会排进事件循环（点「停止」点不动的直接原因）。
     await new Promise<void>(resolve => setTimeout(resolve, 0));
     const promptHistory = applyVisionImagePromptLimit(
-        truncatedHistory.map(msg => ({ ...msg })),
+        truncatedHistory.map(msg => ({
+            ...msg,
+            // 正文里内嵌的裸 base64 图片一律剥离成占位符：它绕过了识图张数上限与压缩，
+            // 会被当成纯文本分词，单张就能把上下文顶爆。
+            content: stripInlineImageDataUrlsFromText(msg.content),
+        })),
         resolveVisionImagePromptLimit(session),
     );
 
@@ -2151,6 +2257,9 @@ export async function buildChatPromptMessages(
         }
     }
 
+    // 上一次别处（设置页测向量 / 另一个房间）可能留下未消费的向量网络耗时，
+    // 不先清零会被这一次 consume 误扣，把没开向量的房间也算出虚假的网络段。
+    consumeEmbeddingNetworkMs();
     const perfMemoryStart = perfMark();
     const [memResults, coreResults, musicLocal, musicCloud] = await Promise.all([
         retrieveMemoriesForPrompt(character.id, wbActivationContext, memConfig).catch(() => null),
@@ -2158,7 +2267,10 @@ export async function buildChatPromptMessages(
         buildMusicLocalMacro(),
         buildMusicCloudMacro(),
     ]);
-    perfSegments.memory = perfMark() - perfMemoryStart;
+    // 记忆段里可能包含一次向量请求的网络往返（开向量召回时）。它不该算进
+    // 「手机准备」——那段时间主线程是空闲的。剥离出来单独展示，本地耗时分项相加才对得上。
+    const memoryNetMs = consumeEmbeddingNetworkMs();
+    perfSegments.memory = Math.max(0, perfMark() - perfMemoryStart - memoryNetMs);
 
     const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
     const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
@@ -2337,6 +2449,7 @@ export async function buildChatPromptMessages(
         coverRequest,
         perf: {
             segments: { ...perfSegments },
+            memoryNetMs,
             localMs: perfMark() - perfT0,
             roomName: session.isGroup
                 ? `群聊·${session.groupName || "群聊"}(${(session.participantIds?.length ?? 0) + 1}人)`
@@ -2350,10 +2463,14 @@ export async function buildChatPromptMessages(
             presetChars: perfPresetChars,
             // 逐本世界书 + 各自字符数：用户据此决定留哪本、删哪本
             worldBooks: perfWorldBooks,
+            // 本轮实际注入的世界书字数（与 worldBooks 的全书字数区分开，面板两个数都显示）
+            worldBookInjectedChars: perfInjectedWorldBookChars,
             chars: {
                 total: perfTotalChars,
                 preset: perfPresetChars,
-                worldBook: perfWorldBookChars,
+                // 这里用「实际注入量」而不是绑定书总字数：后者会让分项之和远超总计
+                // （4 本共 50.8k 显示在 60.5k 总额里），据此删书会删错。
+                worldBook: perfInjectedWorldBookChars,
                 memory: perfMemoryChars,
                 historyAndRecent: perfHistoryChars + perfRecentChars,
             },
@@ -3005,6 +3122,7 @@ async function generateChatCompletionCore(
             source: session.isGroup ? "群聊" : `单聊·${character.name}`,
             roomCount: perf?.roomCount ?? history.length,
             segments: perf?.segments ?? { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 },
+            memoryNetMs: perf?.memoryNetMs,
             localMs: perf?.localMs ?? 0,
             apiMs: null,
             aborted: false,
@@ -3036,6 +3154,7 @@ async function generateChatCompletionCore(
                 source: session.isGroup ? "群聊" : `单聊·${character.name}`,
                 roomCount: perf?.roomCount ?? history.length,
                 segments: perf?.segments ?? { timeline: 0, shortTerm: 0, memory: 0, assemble: 0 },
+                memoryNetMs: perf?.memoryNetMs,
                 localMs: perf?.localMs ?? 0,
                 apiMs,
                 aborted,

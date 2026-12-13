@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useContext } from "react";
 import { Plus, RefreshCw, Rss, AlertCircle, FileEdit, Trash2, X, Check } from "lucide-react";
 import { SettingsContext } from "../phone-settings-app";
 import type { ApiConfig } from "@/lib/settings-types";
-import { loadApiConfigs, removeApiConfigReferences, saveApiConfigs } from "@/lib/settings-storage";
+import { isApiConfigBound, loadApiConfigs, removeApiConfigReferences, saveApiConfigs } from "@/lib/settings-storage";
 import {
     buildGroupedApiView,
     createApiGroup,
@@ -26,7 +26,7 @@ import { ConfirmDialog } from "@/components/ui/modal";
 import { Toggle, Input } from "@/components/ui/form";
 import { Alert } from "@/components/ui/feedback";
 import { Folder, FolderPlus, Pencil, ChevronRight, ArrowUpDown } from "lucide-react";
-import { determineBaseUrl, simpleLLMCall } from "@/lib/api-helpers";
+import { determineBaseUrl, fetchWithServerProxy, simpleLLMCall } from "@/lib/api-helpers";
 
 const DEFAULT_CONFIGS: ApiConfig[] = [
     {
@@ -143,6 +143,10 @@ export function ApiSettings() {
     }, [addConfig, setSubpageRightAction]);
 
     const updateConfig = (id: string, updates: Partial<ApiConfig>) => {
+        // 隐藏是「暂时不用」的收纳动作，只对未被任何绑定引用的配置开放。
+        // 正在用的配置一旦隐藏，下拉里又看不到它，用户就既选不到也取消不了，
+        // 绑定被锁死在暗处。UI 上开关已置灰，这里再兜一道，防止其它入口绕过。
+        if (updates.hidden === true && isApiConfigBound(id)) return;
         persist(configs.map(c => c.id === id ? { ...c, ...updates } : c));
     };
 
@@ -184,7 +188,9 @@ export function ApiSettings() {
             const headers: Record<string, string> = { "Content-Type": "application/json" };
             if (!isGoogleNative) headers["Authorization"] = `Bearer ${config.apiKey}`;
 
-            const response = await fetch(url, { method: "GET", headers });
+            // 走统一出口：开了「服务端转发」的跨域渠道，拉取模型列表同样要由服务端代发，
+            // 否则测试连接能过、一拉模型就 Load failed。
+            const response = await fetchWithServerProxy(url, { method: "GET", headers }, config.serverProxy === true);
 
             if (!response.ok) {
                 const errorData = await response.json().catch(() => ({}));
@@ -266,7 +272,13 @@ export function ApiSettings() {
         <div
             key={config.id}
             className="ui-config-card min-w-0 cursor-pointer"
-            style={{ aspectRatio: "3 / 2", padding: "12px", justifyContent: "space-between" }}
+            style={{
+                aspectRatio: "3 / 2",
+                padding: "12px",
+                justifyContent: "space-between",
+                // 藏起来的配置压暗，文件夹里一眼能分出哪些当前不参与选择
+                opacity: config.hidden === true ? 0.6 : undefined,
+            }}
             role="button"
             tabIndex={0}
             aria-label={`编辑 ${config.name || config.provider}`}
@@ -283,7 +295,12 @@ export function ApiSettings() {
             onPointerUp={onPointerUp}
         >
             <div className="min-w-0 flex flex-col gap-1">
-                <span className="truncate text-[calc(14.4px*var(--app-text-scale,1))] font-bold leading-tight text-[var(--c-text-title)]">{config.name || config.provider}</span>
+                <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[calc(14.4px*var(--app-text-scale,1))] font-bold leading-tight text-[var(--c-text-title)]">{config.name || config.provider}</span>
+                    {config.hidden === true && (
+                        <span className="shrink-0 rounded-[6px] bg-black/10 px-1.5 py-[1px] text-[10px] font-semibold leading-[1.4] text-black/55">已隐藏</span>
+                    )}
+                </span>
                 <span className="menu-desc truncate">{config.defaultModel || config.provider || "未设置模型"}</span>
             </div>
             <div className="flex gap-2 shrink-0 items-center justify-end">
@@ -616,6 +633,41 @@ export function ApiSettings() {
                                                 checked={config.preventEmptyGenerateRambling === true}
                                                 onChange={(v) => updateConfig(config.id, { preventEmptyGenerateRambling: v })}
                                             />
+                                        </div>
+
+                                        <div
+                                            className="ui-toggle-row mt-2 overflow-visible"
+                                            style={{ display: "block", position: "relative", height: "auto", flexShrink: 0, padding: "14px 76px 14px 16px" }}
+                                        >
+                                            <span className="menu-label font-medium">服务端转发</span>
+                                            <span className="menu-desc whitespace-normal break-words leading-[1.45]">
+                                                该渠道浏览器直连报 Load failed（跨域被挡）时开启：请求改由本站 /api/llm-proxy 代发。原生 App 能连、这里连不上，就是这个问题。
+                                            </span>
+                                            <span style={{ position: "absolute", top: 0, bottom: 0, right: 16, display: "flex", alignItems: "center" }}>
+                                                <Toggle
+                                                    checked={config.serverProxy === true}
+                                                    onChange={(v) => updateConfig(config.id, { serverProxy: v })}
+                                                />
+                                            </span>
+                                        </div>
+
+                                        <div
+                                            className="ui-toggle-row mt-2 overflow-visible"
+                                            style={{ display: "block", position: "relative", height: "auto", flexShrink: 0, padding: "14px 76px 14px 16px" }}
+                                        >
+                                            <span className="menu-label font-medium">隐藏此 API</span>
+                                            <span className="menu-desc whitespace-normal break-words leading-[1.45]">
+                                                {isApiConfigBound(config.id)
+                                                    ? "该 API 正在被绑定使用，无法隐藏。请先在「配置绑定」里把它换成别的 API，再来这里隐藏。"
+                                                    : "开启后所有「选 API / 选模型」下拉都不再列出它，配置与令牌仍保留在这里可改。"}
+                                            </span>
+                                            <span style={{ position: "absolute", top: 0, bottom: 0, right: 16, display: "flex", alignItems: "center" }}>
+                                                <Toggle
+                                                    checked={config.hidden === true}
+                                                    disabled={config.hidden !== true && isApiConfigBound(config.id)}
+                                                    onChange={(v) => updateConfig(config.id, { hidden: v })}
+                                                />
+                                            </span>
                                         </div>
 
                                     </>

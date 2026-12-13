@@ -83,14 +83,21 @@ function parseSseEvents(buffer: string): { events: string[]; rest: string } {
 // 流式空闲看门狗：超过该时长没有收到任何字节就中断流式、转非流式重试。
 // 常见诱因是中转站/代理开了响应缓冲——流式表现为"停住几分钟后一口气全出"。
 // 可用 localStorage 键 ai_phone_qa_stream_idle_ms 覆盖（调参/测试用）。
-function qaStreamIdleMs(): number {
+function qaStreamIdleMs(requestChars = 0): number {
     try {
         const raw = Number(localStorage.getItem("ai_phone_qa_stream_idle_ms"));
         if (Number.isFinite(raw) && raw >= 1_000 && raw <= 600_000) return Math.floor(raw);
     } catch {
         // ignore
     }
-    return 90_000;
+    // 自适应：停滞多久才判定「中转站开了响应缓冲」并切非流式。
+    // 关键取舍——切过去之后要整段重发一次请求，所以这个值不能太短（会把正常的长
+    // prefill 误判成卡死，白花一份额度），但也不能一律 90s（小请求白等一分半）。
+    // 用请求体规模分档：上下文越长，上游 prefill 越久，容忍时间相应放大。
+    if (requestChars >= 400_000) return 90_000;
+    if (requestChars >= 150_000) return 75_000;
+    if (requestChars >= 50_000) return 50_000;
+    return 35_000;
 }
 
 async function streamQaProviderRequest(
@@ -105,18 +112,29 @@ async function streamQaProviderRequest(
         if (options.signal.aborted) llmAbort.abort();
         else options.signal.addEventListener("abort", abortHandler);
     }
-    const idleMs = qaStreamIdleMs();
+    // 请求体大小必须在 fetchLlmPayload 之前算：它序列化后会把 payload.body 解绑成 {}，
+    // 之后再读就永远是 0，自适应分档会全部落到最低档。
+    let requestChars = 0;
+    try {
+        for (const msg of request.messagesForLog) {
+            requestChars += typeof msg.content === "string" ? msg.content.length : JSON.stringify(msg.content).length;
+        }
+    } catch { /* 估算失败就用最低档容忍时间 */ }
+    const idleMs = qaStreamIdleMs(requestChars);
+    // 声明必须在看门狗之前：定时器回调里要读它们判断「首字是否已到」。
+    let content = "";
+    let reasoning = "";
     let lastByteAt = Date.now();
     let idleAborted = false;
     const idleTimer = setInterval(() => {
-        if (Date.now() - lastByteAt > idleMs) {
+        // 只在「首字还没到」时才允许判定为缓冲停滞：一旦已经收到任何正文或思考增量，
+        // 说明 SSE 通道是通的，此时模型只是思考停顿——中止并转非流式会把已显示的
+        // 半截文字重发一遍，气泡里文字重复拼接，额度也扣两次。
+        if (!content && !reasoning && Date.now() - lastByteAt > idleMs) {
             idleAborted = true;
             llmAbort.abort();
         }
     }, 2_000);
-
-    let content = "";
-    let reasoning = "";
 
     try {
         const response = await fetchLlmPayload(request, { signal: llmAbort.signal });
@@ -346,12 +364,39 @@ function stripThinkBlocks(text: string): string {
     return text.replace(/<\s*(?:think|thinking)\b[\s\S]*?<\/\s*(?:think|thinking)\s*>/gi, "").trim();
 }
 
+/**
+ * 流式失败后是否允许降级为非流式重发（红线 39）。
+ *
+ * 只认两类「请求根本没被上游处理」的错误：
+ *   1. `API Stream 4xx`——路径或参数不被接受，上游不会计费；
+ *   2. `流式响应没有 body`——连接层就没建立起来。
+ * 断网 / Load failed / 空闲超时 / 500s 总超时 / 429 / 5xx / 「200 但内容为空」一律不重发：
+ * 这些请求上游多半已经收到并计费，再发一次就是同一份钱付两遍。
+ */
+function shouldRetryQaNonStream(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes("流式响应没有 body")) return true;
+    // 空闲看门狗中止：一个字节都没等到，说明上游根本没在往外吐（多半是中转开了响应
+    // 缓冲，整段生成完才一次性下发）。这种情况转非流式是唯一能拿到结果的路径，
+    // 保留该降级——代价是那一次请求可能已被上游受理，属于已知且有意的取舍。
+    if (message.includes("流式响应停滞")) return true;
+    const statusMatch = /API Stream (\d{3})/.exec(message);
+    if (!statusMatch) return false;
+    const status = Number(statusMatch[1]);
+    return status >= 400 && status < 500 && status !== 429;
+}
+
 /** 单次补全：流式优先，流式失败（非用户中断）自动降级为非流式重试。 */
 async function requestQaCompletion(
     apiConfig: ApiConfig,
     messages: LlmRequestMessage[],
     options?: { signal?: AbortSignal; callbacks?: QaStreamCallbacks },
 ): Promise<{ content: string; reasoning: string }> {
+    // 非流式兜底请求自己的中止器：只在真正降级时才启动超时，否则流式阶段跑了多久
+    // 都会被这段计时吃掉（流式 400s 时兜底只剩 100s，长上下文必然二次失败）。
+    const nonStreamController = new AbortController();
+    let nonStreamTimeout: ReturnType<typeof setTimeout> | undefined;
+    const forwardAbort = () => nonStreamController.abort();
     // 输出护栏：配置了「单次最大输出 token」时每次请求带 max_tokens，
     // 写超被服务端安全截断（agent 循环里会自动续接），而不是拖垮整轮
     const maxTokens = getQaMaxOutputTokens() ?? undefined;
@@ -378,9 +423,21 @@ async function requestQaCompletion(
         return result;
     } catch (streamError) {
         if (options?.signal?.aborted) throw streamError;
+        // 只有「请求根本没被上游处理」才允许降级重发一次（红线 39）：
+        //   · API Stream 4xx：路径/参数不被接受，上游不会计费；
+        //   · 流式响应没有 body：连接层就失败了，同样没有生成。
+        // 其余（断网、Load failed、空闲超时、500s 总超时、429、5xx、以及「200 但内容为空」）
+        // 对应的请求上游多半已经收到并计费，重发就是同一份钱付两遍。
+        if (!shouldRetryQaNonStream(streamError)) throw streamError;
         await options?.callbacks?.onStreamFallback?.(formatQaErrorMessage(streamError));
         const request = buildProviderRequest(apiConfig, null, messages, { maxTokens });
-        const response = await fetchLlmPayload(request, { signal: options?.signal });
+        // 兜底请求的超时与外部中止都从这里才开始生效
+        nonStreamTimeout = setTimeout(() => nonStreamController.abort(), 500_000);
+        if (options?.signal) {
+            if (options.signal.aborted) nonStreamController.abort();
+            else options.signal.addEventListener("abort", forwardAbort);
+        }
+        const response = await fetchLlmPayload(request, { signal: nonStreamController.signal });
         if (!response.ok) throw new Error(`API ${response.status}: ${await response.text()}`);
         const parsed = parseProviderResponse(request.providerKind, await response.json());
         const content = stripHallucinatedTimestamps(parsed.content || "").trim();
@@ -389,6 +446,9 @@ async function requestQaCompletion(
         if (visible) await options?.callbacks?.onDelta?.(visible);
         logQaCall({ model: apiConfig.defaultModel, messages: request.messagesForLog, rawResponse: content, reasoning: parsed.reasoning });
         return { content, reasoning: parsed.reasoning || "" };
+    } finally {
+        if (nonStreamTimeout !== undefined) clearTimeout(nonStreamTimeout);
+        if (options?.signal) options.signal.removeEventListener("abort", forwardAbort);
     }
 }
 

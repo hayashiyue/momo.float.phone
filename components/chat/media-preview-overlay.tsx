@@ -45,7 +45,14 @@ export function MediaPreviewOverlay({
             onClick={onClose}
         >
             {imageUrl ? (
-                <img src={imageUrl} alt="" style={{ maxWidth: "90vw", maxHeight: "75vh", objectFit: "contain" }} />
+                // 图片本身必须拦住冒泡：遮罩挂了 onClick={onClose}，不拦的话手指落在图上
+                // 就会立刻关闭预览（资源集市复用这个组件，表现为「点进去看不了」）。
+                <img
+                    src={imageUrl}
+                    alt=""
+                    onClick={e => e.stopPropagation()}
+                    style={{ maxWidth: "90vw", maxHeight: "75vh", objectFit: "contain" }}
+                />
             ) : description ? (
                 <div
                     style={{ color: "#fff", opacity: 0.9, maxWidth: "min(85vw, 420px)", maxHeight: "60vh", overflowY: "auto", fontSize: "calc(14px*var(--app-text-scale,1))", lineHeight: 1.8, fontStyle: "italic", whiteSpace: "pre-wrap" }}

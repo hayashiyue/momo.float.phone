@@ -172,18 +172,35 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
             return;
         }
         let cancelled = false;
-        resolvePackStickerMap(activePack)
-            .then(map => {
-                if (cancelled) return;
-                // 整体替换而不是合并：只保留当前激活图集，切走后旧图集的 Base64 立即释放
-                setPackUrlMap({ [activePack.id]: map });
-            })
-            .catch(() => {
-                // 读图失败不能静默留空（无 catch 时整本图集全空白且永不重试）
-                if (cancelled) return;
-                setPackUrlMap({});
-            });
-        return () => { cancelled = true; };
+        let retryTimer: ReturnType<typeof setTimeout> | null = null;
+        const load = (attempt: number) => {
+            resolvePackStickerMap(activePack)
+                .then(map => {
+                    if (cancelled) return;
+                    if (Object.keys(map).length === 0 && attempt < 2) {
+                        // 读到空表多半是 IDB 水合/连接重建未完成：延迟重试一次。
+                        retryTimer = setTimeout(() => load(attempt + 1), 400);
+                        return;
+                    }
+                    // 整体替换而不是合并：只保留当前激活图集，切走后旧图集的 Base64 立即释放
+                    setPackUrlMap({ [activePack.id]: map });
+                })
+                .catch(() => {
+                    if (cancelled) return;
+                    // 失败不清空已有图集：清成 {} 会让整本表情一起消失（要么全出、要么全没），
+                    // 保留上一次成功的结果，并延迟重试一次。
+                    if (attempt < 2) {
+                        retryTimer = setTimeout(() => load(attempt + 1), 400);
+                        return;
+                    }
+                    setPackUrlMap(prev => (prev[activePack.id] ? prev : {}));
+                });
+        };
+        load(0);
+        return () => {
+            cancelled = true;
+            if (retryTimer) clearTimeout(retryTimer);
+        };
     }, [activePack]);
 
     // 切换图集时把可见窗口收回第一批，避免上一图集滚出来的大窗口带过来

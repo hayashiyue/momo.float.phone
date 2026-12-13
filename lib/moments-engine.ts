@@ -692,9 +692,11 @@ async function generateNPCReactionsViaLLM(
 
     dispatchMomentsUpdated();
 
-    // Trigger character reply if NPC comments were added
+    // Trigger character reply if NPC comments were added.
+    // allowCharacterComments：这批「NPC 生成」里被 resolveGeneratedMomentActor 升级成
+    // 真实角色的同世界好友，也应该让发帖人回一轮，否则路人 NPC 被回、真好友被无视。
     if (npcCommentsCreated.length > 0) {
-        triggerCharacterReplyIfNeeded(post, npcCommentsCreated);
+        triggerCharacterReplyIfNeeded(post, npcCommentsCreated, { allowCharacterComments: true });
     }
 }
 
@@ -1064,14 +1066,25 @@ async function triggerCharacterReply(
 
 /**
  * Determine whether to trigger character reply based on new comments.
- * Only triggers for user/NPC comments (not character, to prevent loops).
+ *
+ * 用户 / NPC 评论永远触发回复。真实角色（character）的评论默认不触发——角色之间互相
+ * 回复会 A↔B 无限往返，每轮都是真实 API 调用。
+ *
+ * 但「同一批 NPC 生成里被升级成 character 的同世界好友」必须算进来：那批评论里路人 NPC
+ * 会被回复、真好友反而被一刀切拦死，表现为「同世界角色来评论了却不理」。
+ * 该入口只在 generateNPCReactionsViaLLM 里传一次 allowCharacterComments，且
+ * triggerCharacterReply 落库后不会再调用本函数，天然单向终结，不会死循环。
  */
 function triggerCharacterReplyIfNeeded(
     post: MomentPost,
     newComments: MomentComment[],
+    options?: { allowCharacterComments?: boolean },
 ): void {
-    // Filter: only user/NPC comments trigger replies (character comments don't, to prevent loops)
-    const triggeringComments = newComments.filter(c => c.authorType === "user" || c.authorType === "npc");
+    const triggeringComments = newComments.filter(c =>
+        c.authorType === "user"
+        || c.authorType === "npc"
+        || (options?.allowCharacterComments === true && c.authorType === "character")
+    );
     if (triggeringComments.length === 0) return;
 
     const chars = loadCharacters();
@@ -1093,7 +1106,9 @@ function triggerCharacterReplyIfNeeded(
     for (const charId of characterIdsToNotify) {
         if (!chars.find(c => c.id === charId)) continue;
         const visibleTriggeringComments = triggeringComments.filter(comment =>
-            isMomentCommentVisibleToCharacter(post, comment, charId)
+            // 角色不回自己的评论：同批生成里该角色自己也可能发了评论
+            !(comment.authorType === "character" && comment.authorId === charId)
+            && isMomentCommentVisibleToCharacter(post, comment, charId)
         );
         if (visibleTriggeringComments.length === 0) continue;
 

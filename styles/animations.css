@@ -57,6 +57,17 @@
   animation: stickerBounce 0.4s ease-out;
 }
 
+/* GIF 入场只改透明度，不带 transform: scale：iOS WebKit 在动图处于活跃缩放合成层时
+   会偶发停帧（只画首帧）。 */
+@keyframes stickerFade {
+  0%   { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+.sticker-fade {
+  animation: stickerFade 0.18s ease-out;
+}
+
 /* ── Transition Utilities ── */
 
 .transition-colors {

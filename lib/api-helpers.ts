@@ -69,6 +69,40 @@ export function buildRequestHeaders(config: ApiConfig, baseUrl: string): Record<
 }
 
 /**
+ * 服务端转发开关为真时，把请求改发本站 /api/llm-proxy 由服务端代发。
+ *
+ * 用途：小手机跑在浏览器/PWA 里，受同源策略限制；有些渠道（中转站）不给
+ * Access-Control-Allow-Origin，浏览器侧就会直接 Load failed。Chatbox / RikkaHub
+ * 这类原生 App 走系统网络栈不受此限，所以会出现「App 能连、小手机连不上」。
+ * 注意：走这条路 API Key 会经过本站函数，且受平台函数时长限制，默认关闭。
+ */
+export function fetchWithServerProxy(
+    url: string,
+    init: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
+    serverProxy?: boolean,
+): Promise<Response> {
+    if (!serverProxy) {
+        return fetch(url, {
+            method: init.method ?? "POST",
+            headers: init.headers,
+            body: init.body,
+            signal: init.signal,
+        });
+    }
+    return fetch("/api/llm-proxy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            url,
+            method: init.method ?? "POST",
+            headers: init.headers ?? {},
+            body: init.body,
+        }),
+        signal: init.signal,
+    });
+}
+
+/**
  * Check if this provider uses the native Anthropic Messages API format
  * (not OpenAI-compatible chat/completions).
  * Only true for direct Anthropic API — proxies/relays that wrap Anthropic
@@ -99,6 +133,49 @@ export type SimpleLLMRequest = {
     body: string;
     providerKind: "anthropic" | "gemini" | "openai-compatible";
 };
+
+type SalvagedNonStream = { content: string; reasoning: string; error?: string };
+
+/**
+ * 从一段「本该是 SSE、实际是整段 JSON」的响应原文里抢救内容。
+ *
+ * 场景：不少中转站不认 stream:true，直接回一整段普通 JSON。此时上游已经生成完、
+ * 额度已扣，如果只按「一个增量都没收到」判失败，这次付费就白花了。
+ * 返回 null 表示这段原文里没有任何可用内容。
+ */
+export function salvageNonStreamText(rawText: string): SalvagedNonStream {
+    const text = rawText.trim();
+    if (!text) return { content: "", reasoning: "", error: "API 返回 200 但响应体为空" };
+
+    // SSE 里夹着的 data: 行也可能带着完整结果，去掉前缀再试
+    const candidates = [text];
+    if (text.includes("data:")) {
+        candidates.push(text.split("\n").map(line => line.replace(/^data:\s*/, "")).filter(Boolean).join(""));
+    }
+
+    for (const candidate of candidates) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(candidate); } catch { continue; }
+        if (!parsed || typeof parsed !== "object") continue;
+        const record = parsed as Record<string, unknown>;
+
+        // 上游报错体：原样透出上游文字，方便判断到底发生了什么
+        if (record.error !== undefined) {
+            const err = record.error;
+            const message = typeof err === "string"
+                ? err
+                : (typeof (err as { message?: unknown })?.message === "string" ? String((err as { message?: unknown }).message) : "");
+            if (message.trim()) return { content: "", reasoning: "", error: message.trim() };
+        }
+
+        const extracted = extractLLMContent(record);
+        if (extracted) {
+            return { content: extracted, reasoning: extractReasoningContent(record) };
+        }
+    }
+
+    return { content: "", reasoning: "", error: "API 返回 200 但内容为空" };
+}
 
 /**
  * simpleLLMCall 的请求构造（地址 / 头 / 请求体），非流式与流式共用，保证两条路径发出的内容一致。
@@ -200,7 +277,7 @@ export async function simpleLLMCall(
         const bodyTokenEstimate = Math.ceil(bodySize / 3);
         console.log("[simpleLLMCall] Request:", { url: fetchUrl.slice(0, 80), bodySize, bodyTokenEstimate, model: config.defaultModel });
 
-        const res = await fetch(fetchUrl, { method: "POST", headers, body, signal: options?.signal });
+        const res = await fetchWithServerProxy(fetchUrl, { method: "POST", headers, body, signal: options?.signal }, config.serverProxy === true);
 
         if (!res.ok) {
             const errText = await res.text().catch(() => "");

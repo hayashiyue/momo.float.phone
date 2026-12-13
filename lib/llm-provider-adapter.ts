@@ -258,13 +258,14 @@ export function buildProviderRequest(
     const guardedMessages = config.enableImageRecognition === true ? messages : stripVisionParts(messages);
     const providerMessages = ensureProviderHasUserMessage(normalizeNativeToolMessageAdjacency(guardedMessages));
 
-    if (providerKind === "anthropic") {
-        return buildAnthropicRequest(config, preset, baseUrl, providerMessages, options);
-    }
-    if (providerKind === "gemini") {
-        return buildGeminiRequest(config, preset, baseUrl, providerMessages, options);
-    }
-    return buildOpenAICompatibleRequest(config, preset, baseUrl, providerMessages, options);
+    const payload = providerKind === "anthropic"
+        ? buildAnthropicRequest(config, preset, baseUrl, providerMessages, options)
+        : providerKind === "gemini"
+            ? buildGeminiRequest(config, preset, baseUrl, providerMessages, options)
+            : buildOpenAICompatibleRequest(config, preset, baseUrl, providerMessages, options);
+    // 服务端转发开关：该渠道未开放浏览器 CORS 时，请求改由 /api/llm-proxy 代发。
+    if (config.serverProxy === true) payload.serverProxy = true;
+    return payload;
 }
 
 // 剥离逻辑收敛到 api-helpers（更底层，微信助手运行时也照抄同一份正则）；

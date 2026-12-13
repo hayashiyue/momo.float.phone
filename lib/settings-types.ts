@@ -167,6 +167,17 @@ export type ApiConfig = {
     preventEmptyGenerateRambling?: boolean;
     /** 所属文件夹（API 分组收纳）；undefined = 未分组 */
     groupId?: string;
+    /**
+     * 隐藏该 API：设置页仍可见（可编辑/取消），但所有「选 API / 选模型」的下拉
+     * 与绑定候选都不再列出它。用于暂时不用的中转站，避免删掉后令牌找不回来。
+     */
+    hidden?: boolean;
+    /**
+     * 服务端转发：请求改发本站 /api/llm-proxy 由服务端代发，绕过浏览器 CORS。
+     * 部分中转站未开放 Access-Control-Allow-Origin，浏览器/PWA 直连会 Load failed，
+     * 而原生 App（Chatbox / RikkaHub）不受此限制。
+     */
+    serverProxy?: boolean;
 };
 
 /** API 文件夹（分组收纳用） */

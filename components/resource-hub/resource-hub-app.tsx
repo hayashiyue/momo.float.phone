@@ -18,6 +18,7 @@ import {
     fetchResourceHubText,
     loadResourceHubSource,
     purgeShareIndexCache,
+    resolveResourceHubAssetMirrorUrls,
     resolveResourceHubAssetUrl,
     saveResourceHubSource,
 } from "@/lib/resource-hub-client";
@@ -67,6 +68,43 @@ import { RichEditor, type RichEditorHandle } from "@/components/resource-hub/ric
 import { PixelHourglass } from "@/components/pixel-hourglass";
 
 type LoadState = "loading" | "ready" | "error";
+
+/**
+ * 展示用图片：按镜像列表逐个 onError 兜底。
+ *
+ * 详情页图片原先只挂一个主镜像 URL 且没有 onError，一旦那次请求失败（@commit URL
+ * 在 CDN 里不存在、回源 raw.githubusercontent 被挡），元素就永久空白，只有整页重载
+ * 把 ref 重置回分支名才恢复——用户感知到的「第一次能看、之后点进去看不了、要重进
+ * 小手机才恢复」就是这个。这里把失败路径全部转成「换下一个镜像」，全失败才显示占位。
+ */
+function MirroredAssetImage({ source, path, alt, className }: {
+    source: ResourceHubSource;
+    path: string;
+    alt: string;
+    /** 缩略图要带 .rh-entry-thumb（52×52 定尺），详情大图由 .rh-detail2-imgwrap img 约束 */
+    className?: string;
+}) {
+    const candidates = useMemo(() => resolveResourceHubAssetMirrorUrls(source, path), [source, path]);
+    const [index, setIndex] = useState(0);
+    useEffect(() => { setIndex(0); }, [path]);
+    if (index >= candidates.length) {
+        // 占位必须继承原位置的尺寸类，否则缩略图位置会塌成一个 emoji 的大小
+        return (
+            <span className={`rh-entry-thumb-blank${className ? ` ${className}` : ""}`} aria-label={alt || "图片加载失败"}>
+                🖼
+            </span>
+        );
+    }
+    return (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+            className={className}
+            src={candidates[index]}
+            alt={alt}
+            onError={() => setIndex(current => current + 1)}
+        />
+    );
+}
 
 /** 富文本编辑器的四个落点：上传弹窗和编辑弹窗各有标题与说明 */
 type RichField = "uploadTitle" | "uploadDesc" | "editTitle" | "editDesc";
@@ -715,15 +753,15 @@ export function ResourceHubApp({ onClose, onNotice }: { onClose: () => void; onN
 
     /** 作者头像：优先用随资源发布的 .avatar.png；自己的帖子退回本机头像；都没有就用默认像素头像 */
     const renderAuthorAvatar = (entry: ShareIndexEntry | null, size: number) => {
-        const published = entry?.avatar ? resolveResourceHubAssetUrl(source, entry.avatar) : "";
         const local = !entry || myRecordFor(entry.path) ? profile.avatarDataUrl : "";
-        const url = published || local;
         return (
             <span className="rh-avatar" style={{ width: size, height: size }}>
-                {url
-                    // eslint-disable-next-line @next/next/no-img-element
-                    ? <img src={url} alt="" width={size} height={size} />
-                    : <DefaultPixelAvatar size={size} />}
+                {entry?.avatar
+                    ? <MirroredAssetImage source={source} path={entry.avatar} alt="" />
+                    : local
+                        // eslint-disable-next-line @next/next/no-img-element
+                        ? <img src={local} alt="" width={size} height={size} />
+                        : <DefaultPixelAvatar size={size} />}
             </span>
         );
     };
@@ -748,8 +786,7 @@ export function ResourceHubApp({ onClose, onNotice }: { onClose: () => void; onN
     const renderEntryRow = (entry: ShareIndexEntry, showFolder = false, flowers?: number | "loading") => (
         <button key={entry.path} className="rh-entry" onClick={() => { setActiveEntry(entry); setSelectedFile(entry.files[0] ?? null); }}>
             {entry.images.length > 0 ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img className="rh-entry-thumb" src={resolveResourceHubAssetUrl(source, entry.images[0])} alt="" loading="lazy" />
+                <MirroredAssetImage source={source} path={entry.images[0]} alt="" className="rh-entry-thumb" />
             ) : (
                 <span className="rh-entry-thumb rh-entry-thumb-blank">📄</span>
             )}
@@ -1045,23 +1082,25 @@ export function ResourceHubApp({ onClose, onNotice }: { onClose: () => void; onN
                                 {activeEntry.description
                                     ? <div className="rh-detail2-desc"><RichText text={activeEntry.description} mode="full" /></div>
                                     : <div className="rh-detail2-desc rh-detail2-desc-empty">（该资源没有说明文字）</div>}
-                                {activeEntry.images.map(img => {
-                                    const url = resolveResourceHubAssetUrl(source, img);
-                                    return (
-                                        // 点击层放在外层 div 而非 img 本身：iOS WebKit 对非交互元素
-                                        // 的点击合成不可靠，聊天页同款结构在 iOS 上验证可用
-                                        <div
-                                            key={img}
-                                            className="rh-detail2-imgwrap"
-                                            role="button"
-                                            style={{ cursor: "pointer" }}
-                                            onClick={e => { e.stopPropagation(); setPreviewImage(url); }}
-                                        >
-                                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                                            <img src={url} alt="" loading="lazy" />
-                                        </div>
-                                    );
-                                })}
+                                {activeEntry.images.map(img => (
+                                    // 点击层放在外层 div 而非 img 本身：iOS WebKit 对非交互元素
+                                    // 的点击合成不可靠，聊天页同款结构在 iOS 上验证可用
+                                    <div
+                                        key={img}
+                                        className="rh-detail2-imgwrap"
+                                        role="button"
+                                        style={{ cursor: "pointer" }}
+                                        onClick={e => {
+                                            e.stopPropagation();
+                                            // 用已加载成功的真实地址：图片组件可能已自动切到备用镜像，
+                                            // 再按主镜像重算会把预览打回那个加载不出来的地址。
+                                            const loaded = (e.currentTarget.querySelector("img") as HTMLImageElement | null)?.currentSrc;
+                                            setPreviewImage(loaded || resolveResourceHubAssetUrl(source, img));
+                                        }}
+                                    >
+                                        <MirroredAssetImage source={source} path={img} alt="" />
+                                    </div>
+                                ))}
                             </div>
 
                             {activeEntry.files.length > 0 ? (

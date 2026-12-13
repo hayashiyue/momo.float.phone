@@ -1733,20 +1733,27 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
 
     useEffect(() => {
         if (resolvedUrl || d?.stickerUrl || !label || !characterId) return;
+        let cancelled = false;
+        let retryTimer: ReturnType<typeof setTimeout> | null = null;
+        // 图集索引（kv-db）可能还没水合完：此时 findCustomStickerByName 返回空，
+        // 原实现直接 return 永不重试，气泡就永久停在「[表情包名]」文字兜底，
+        // 只有重新挂载才恢复（表现为「偶尔不显示表情包、重进小手机才好」）。
+        const scheduleRetry = () => {
+            if (retryTick >= 3) return;
+            retryTimer = setTimeout(() => setRetryTick(tick => tick + 1), 400);
+        };
         const custom = findCustomStickerByName(characterId, label);
-        if (!custom) return;
+        if (!custom) { scheduleRetry(); return () => { cancelled = true; if (retryTimer) clearTimeout(retryTimer); }; }
         if (custom.externalUrl) {
             putStickerCache(cacheKey, custom.externalUrl);
             setResolvedUrl(custom.externalUrl);
             return;
         }
-        if (!custom.assetId) return;
+        if (!custom.assetId) { scheduleRetry(); return () => { cancelled = true; if (retryTimer) clearTimeout(retryTimer); }; }
         // Check cache
         const cached = _stickerUrlCache.get(cacheKey);
         if (cached) { setResolvedUrl(cached); return; }
         // Only hit IndexedDB once, then cache
-        let cancelled = false;
-        let retryTimer: ReturnType<typeof setTimeout> | null = null;
         resolveCustomStickerUrl(custom.assetId).catch(() => null).then(url => {
             if (cancelled) return;
             if (url) {
@@ -1754,10 +1761,8 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
                 setResolvedUrl(url);
                 return;
             }
-            // 只重试一次，避免 IDB 真的没有这条资源时无限打转
-            if (retryTick < 1) {
-                retryTimer = setTimeout(() => setRetryTick(tick => tick + 1), 400);
-            }
+            // 限次重试，避免 IDB 真的没有这条资源时无限打转
+            scheduleRetry();
         });
         return () => {
             cancelled = true;
@@ -1771,14 +1776,19 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
     // 只认 useState 初值会一直显示兜底文字。
     const imgUrl = d?.stickerUrl || resolvedUrl || _stickerUrlCache.get(cacheKey) || null;
     if (imgUrl) {
+        // 动图（GIF）不放 sticker-bounce 的 transform: scale 合成层里：
+        // iOS WebKit 对「GIF 处于活跃合成层动画中」有已知的停帧行为，表现为发出后
+        // 偶发卡在首帧不动。动图改用纯透明度渐显，避免触发合成层重绘动画。
+        const isAnimated = /^data:image\/gif/i.test(imgUrl) || /\.gif(?:\?|#|$)/i.test(imgUrl);
         return (
-            <div className="chat-sticker chat-sticker-image sticker-bounce p-1">
+            <div className={`chat-sticker chat-sticker-image p-1${isAnimated ? " sticker-fade" : " sticker-bounce"}`}>
                 <img
                     src={imgUrl}
                     alt={label || "表情包"}
                     referrerPolicy="no-referrer"
                     className="w-[120px] h-[120px] object-contain"
-                    decoding="async"
+                    // 动图不走 async 解码：部分 WebKit 版本下异步解码会只解码首帧
+                    decoding={isAnimated ? "sync" : "async"}
                     style={{ WebkitTouchCallout: 'none', userSelect: 'none', pointerEvents: 'none' }}
                 />
             </div>

@@ -141,7 +141,10 @@ export function BindingManager() {
     };
 
     const reloadData = () => {
-        setApiConfigs(sortApiConfigsByName(loadApiConfigs()));
+        // 绑定下拉不列已隐藏的 API。隐藏只对「未被任何绑定引用」的配置开放
+        // （见 api-settings 的 isApiConfigBound 拦截），所以这里过滤不会让
+        // 正在使用的项凭空消失——那种状态在数据层就不可能出现。
+        setApiConfigs(sortApiConfigsByName(loadApiConfigs().filter(c => c.hidden !== true)));
         setImageSettings(loadImageGenerationSettings());
         setVoiceConfigs(sortOptions(loadVoiceConfigs()));
         setPresets(sortOptions(loadPresets()));
@@ -199,7 +202,9 @@ export function BindingManager() {
     useEffect(() => {
         if (!isLoaded) return;
         const validSets = {
-            api: new Set(apiConfigs.map(c => c.id)),
+            // 这里仍用全量（含已隐藏）：判断的是「配置是否还存在」，不是「是否可选」。
+            // 若用过滤后的列表，任何一次隐藏都会把绑定当悬空引用清掉——那才是真丢配置。
+            api: new Set(loadApiConfigs().map(c => c.id)),
             image: new Set(imageSettings ? getImageGenerationBindingOptions(imageSettings).map(option => option.id) : []),
             voice: new Set(voiceConfigs.map(c => c.id)),
             preset: new Set(presets.map(p => p.id)),

@@ -158,6 +158,30 @@ export function resolveResourceHubAssetUrl(source: ResourceHubSource, pathOrUrl:
     return buildMirrorUrls(source, pathOrUrl)[0];
 }
 
+/**
+ * 图片展示用的镜像候选列表（按优先级）。
+ *
+ * 展示链路原先只给主镜像一个 URL，而 resolveLatestSha 一旦成功就会把 ref 换成
+ * commit sha——这是个 CDN 里从不存在的新 URL，必须回源 raw.githubusercontent，
+ * 国内经常失败，图片就永久空白且不会重试（只有整页重载把 _resolvedRef 重置回
+ * 分支名才恢复）。这里把 @sha 与分支名两套镜像都给出，由 <img> 逐个 onError 兜底。
+ */
+export function resolveResourceHubAssetMirrorUrls(source: ResourceHubSource, pathOrUrl: string): string[] {
+    if (/^https?:\/\//i.test(pathOrUrl)) return [pathOrUrl];
+    const urls = buildMirrorUrls(source, pathOrUrl);
+    const ref = effectiveRef(source);
+    if (ref !== source.branch) {
+        const clean = encodePath(pathOrUrl);
+        const { owner, repo, branch } = source;
+        urls.push(
+            `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${clean}`,
+            `https://fastly.jsdelivr.net/gh/${owner}/${repo}@${branch}/${clean}`,
+            `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${clean}`,
+        );
+    }
+    return urls;
+}
+
 // ── 目录索引 ──
 
 function normalizeIndex(raw: unknown): ShareIndex {

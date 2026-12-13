@@ -161,17 +161,24 @@ function invalidateCommentMemo(): void {
 export function loadMomentComments(postId: string): MomentComment[] {
     const all = loadAllMomentComments();
     if (_commentsMemoSource !== all || _commentsMemoLength !== all.length) {
+        // 失效时一次线性遍历把全表分好桶，而不是等到每个 postId 各扫一遍全表：
+        // 扫 80 条 post 时前者是 1 遍全表，后者是 80 遍（进房「扫描其它应用」
+        // 500ms 的主因）。分桶后每个桶各自排序一次。
         _commentsByPostMemoMap.clear();
+        for (const comment of all) {
+            const bucket = _commentsByPostMemoMap.get(comment.postId);
+            if (bucket) bucket.push(comment);
+            else _commentsByPostMemoMap.set(comment.postId, [comment]);
+        }
+        for (const bucket of _commentsByPostMemoMap.values()) {
+            bucket.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        }
         _commentsMemoSource = all;
         _commentsMemoLength = all.length;
     }
     const cached = _commentsByPostMemoMap.get(postId);
-    if (cached) return cached.slice();
-    const filtered = all
-        .filter(c => c.postId === postId)
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    _commentsByPostMemoMap.set(postId, filtered);
-    return filtered.slice();
+    // 缓存数组只读：调用方拿到的是副本，避免外部 push 污染分桶
+    return cached ? cached.slice() : [];
 }
 
 export function addMomentComment(comment: Omit<MomentComment, "id" | "createdAt"> & { createdAt?: string }): MomentComment {

@@ -3,7 +3,7 @@
 
 import type { ApiConfig } from "./settings-types";
 import type { MemoryEntry, MemorySearchResult } from "./memory-types";
-import { determineBaseUrl, buildRequestHeaders } from "./api-helpers";
+import { determineBaseUrl, buildRequestHeaders, fetchWithServerProxy } from "./api-helpers";
 
 // ── Provider → Embedding Model Mapping ──
 
@@ -35,6 +35,20 @@ export function resolveEmbeddingModel(apiConfig: Pick<ApiConfig, "provider" | "d
 
 // ── Embedding API ──
 
+/** 向量请求超时：超时即降级本地关键词检索，不让记忆召回拖死整轮生成。 */
+const EMBEDDING_TIMEOUT_MS = 8_000;
+
+// 上一次向量请求的网络耗时（毫秒）。打点面板用它把「等 API」从
+// 「手机准备」里剥离出来：这段本地主线程其实是空闲的，混在一起会
+// 让人误判成手机卡顿。由调用方 consume 后清零。
+let _lastEmbeddingNetworkMs = 0;
+
+export function consumeEmbeddingNetworkMs(): number {
+    const value = _lastEmbeddingNetworkMs;
+    _lastEmbeddingNetworkMs = 0;
+    return value;
+}
+
 export async function generateEmbedding(
     text: string,
     apiConfig: ApiConfig,
@@ -59,15 +73,22 @@ export async function generateEmbedding(
 
     const headers = buildRequestHeaders(apiConfig, baseUrl);
 
+    // 裸 fetch 没有超时：中转站挂住时这段会一直等下去，而它被算在「查记忆」的
+    // 本地耗时里，表现为「手机准备很慢」，实际主线程是空闲的。加 8s 上限后
+    // 超时直接降级到本地关键词检索，不拖死主链路。
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), EMBEDDING_TIMEOUT_MS);
+    const netStart = Date.now();
     try {
-        const res = await fetch(url, {
+        const res = await fetchWithServerProxy(url, {
             method: "POST",
             headers,
             body: JSON.stringify({
                 model: embeddingModel,
                 input: text,
             }),
-        });
+            signal: controller.signal,
+        }, apiConfig.serverProxy === true);
         if (!res.ok) {
             return fail(`API 错误 ${res.status}: ${await res.text()}`);
         }
@@ -81,6 +102,9 @@ export async function generateEmbedding(
         if (options.throwOnError) throw err;
         console.warn("[MemoryEmbedding] fetch error:", err);
         return null;
+    } finally {
+        clearTimeout(timer);
+        _lastEmbeddingNetworkMs = Date.now() - netStart;
     }
 }
 
